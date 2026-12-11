@@ -26,3 +26,8 @@ runs/
 Thumbs.db
 .vscode/
 .idea/
+
+# Pesi e cache (troppo grandi per GitHub)
+weights/*
+!weights/.gitkeep
+cache/
