@@ -1,0 +1,9 @@
+torch>=2.5.0
+torchvision>=0.20.0
+ultralytics>=8.3.0
+opencv-python>=4.10.0
+numpy>=2.0.0
+scipy>=1.14.0
+scikit-learn>=1.5.0
+lap>=0.5.12
+matplotlib>=3.9.0

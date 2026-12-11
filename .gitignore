@@ -1,0 +1,28 @@
+# Virtual environments & Python caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Dataset & media (download separately, too large for Git)
+dataset/
+*.mp4
+*.avi
+*.mov
+*.mkv
+
+# Evaluation / inference outputs & Ultralytics runs
+results/
+results_*/
+FOO_TEST/foo_results/*
+!FOO_TEST/foo_results/.gitkeep
+runs/
+
+# OS / IDE files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
