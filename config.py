@@ -20,8 +20,9 @@ CACHE_DIR = ROOT / "cache"              # frame pre-decodificati, NON su git
 # Clip in ingresso al modello
 # --------------------------------------------------------------------------- #
 CLIP_LEN = 16            # [FISSO] frame per clip, come il pre-training Kinetics
-TARGET_FPS = 5           # [DATI] fps minimo nel train = 6 -> 5 va bene per tutti
-CLIP_SEC = CLIP_LEN / TARGET_FPS   # = 3.2 s di contesto per clip
+TARGET_FPS = 5           # [ESPERIMENTO] durata chunk: 8 fps -> 2.0 s | 5 -> 3.2 s | 4 -> 4.0 s
+TARGET_FPS_OPTIONS = (4, 5, 8)     # (a 8 fps i pochi video a 6 fps avranno frame ripetuti)
+CLIP_SEC = CLIP_LEN / TARGET_FPS   # durata L di un chunk (3.2 s con 5 fps)
 IMG_SIZE = 112           # [ESPERIMENTO] confrontare 112 / 160 / 224
 IMG_SIZE_OPTIONS = (112, 160, 224)
 
@@ -32,23 +33,28 @@ STD = (0.22803, 0.22145, 0.216989)
 # --------------------------------------------------------------------------- #
 # Etichettatura delle clip di training (tempi in secondi, g = onset dal JSON)
 # g = "first frame at which the dumping action becomes visible" (PDF progetto)
-# Una clip e' identificata dal suo istante di FINE t_end.
+# Un chunk copre [t_end - CLIP_SEC, t_end] ed e' identificato dalla sua FINE t_end.
+# In training la griglia dei chunk parte da un offset casuale, perche' a test
+# g puo' cadere ovunque rispetto ai bordi dei chunk.
 # --------------------------------------------------------------------------- #
-POS_END_RANGE = (1.5, 5.0)   # [DA VERIFICARE] positiva se t_end in [g+1.5, g+5]
-NEG_END_BEFORE = 0.0         # negativa (hard negative) se t_end <= g + 0.0
-# tutto il resto dei video positivi e' zona IGNORATA (non usata nel training)
+POS_MIN_AFTER_G = 1.0    # [DA VERIFICARE] positivo se t_end in [g+1, g+CLIP_SEC]:
+                         # il chunk inizia prima di g e contiene almeno [g, g+1]
+NEG_END_BEFORE = 0.0     # negativo (hard negative) se t_end <= g
+# (g, g+1) e t_end > g+CLIP_SEC  -> zona IGNORATA (gesto visto a meta' o non piu' visibile)
+# video normal: tutti i chunk negativi
 
 # --------------------------------------------------------------------------- #
 # Inferenza causale (test.py) e decisione
 # --------------------------------------------------------------------------- #
-STRIDE_SEC = 0.5         # [ESPERIMENTO] ogni quanto valutare una nuova finestra
+# Chunk SEQUENZIALI, non sovrapposti (indicazione del prof): ogni frame visto 1 volta
+STRIDE_SEC = CLIP_SEC    # [FISSO] stride = durata del chunk
 THRESHOLD = 0.5          # [DA TARARE] su split held-out del train, NON su val
-PERSISTENCE_K = 2        # [DA TARARE] finestre consecutive >= THRESHOLD
-SMOOTH_WINDOWS = 1       # [DA TARARE] media mobile causale (1 = nessuna)
+PERSISTENCE_K = 1        # [FISSO] con chunk sequenziali ogni chunk in piu' = +CLIP_SEC di ritardo
+SMOOTH_PREV = False      # [DA TARARE] True = media prob. con il chunk precedente (se troppi FP)
 
-# Onset scritto nel .txt (regola del prof): ultimo secondo del chunk che
-# CONFERMA l'allarme -> onset = floor(t_end del chunk k-esimo)
-ONSET_RULE = "floor_end_of_confirming_chunk"
+# Onset scritto nel .txt (regola del prof): ultimo secondo del chunk in cui
+# viene rilevata l'azione -> onset = floor(t_end di quel chunk)
+ONSET_RULE = "floor_end_of_detecting_chunk"
 
 # --------------------------------------------------------------------------- #
 # Validazione interna

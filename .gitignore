@@ -31,3 +31,6 @@ Thumbs.db
 weights/*
 !weights/.gitkeep
 cache/
+
+# Analisi esplorative locali
+analisi_g/
