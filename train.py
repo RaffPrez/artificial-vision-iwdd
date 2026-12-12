@@ -1,1 +1,348 @@
-"""Fine-tuning r2plus1d_18 (Colab). (Persona 2)"""
+"""Fine-tuning graduale in 2 stadi per Action Recognition (locale CPU/GPU e Colab).
+
+Stadio A: warm-up della sola testa finale (backbone congelato).
+Stadio B: fine-tuning selettivo dei blocchi profondi + testa con LR differenziato,
+CosineAnnealingLR ed early stopping. Salva checkpoint autonomi in weights/.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import random
+import time
+from pathlib import Path
+from typing import Any
+
+import torch
+import torch.nn as nn
+from torch.utils.data import DataLoader, TensorDataset
+
+import config
+from src.model import (
+    MODEL_REGISTRY,
+    build_action_model,
+    count_parameters,
+    get_model_spec,
+    get_optimizer_param_groups,
+    save_checkpoint,
+    set_trainable_stage,
+)
+
+
+def set_seed(seed: int) -> None:
+    """Fissa i seed principali per riproducibilita'."""
+    random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def _compute_binary_metrics(
+    logits: torch.Tensor, targets: torch.Tensor, threshold: float = 0.5
+) -> dict[str, float]:
+    """Calcola accuracy, precision, recall e F1 su batch/epoca binaria."""
+    probs = torch.sigmoid(logits)
+    preds = (probs >= threshold).long()
+    y_true = (targets >= 0.5).long()
+
+    tp = int(((preds == 1) & (y_true == 1)).sum().item())
+    fp = int(((preds == 1) & (y_true == 0)).sum().item())
+    fn = int(((preds == 0) & (y_true == 1)).sum().item())
+    total = int(y_true.numel())
+    correct = int((preds == y_true).sum().item())
+
+    precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+    recall = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+    f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
+    acc = correct / total if total > 0 else 0.0
+    return {"acc": acc, "precision": precision, "recall": recall, "f1": f1}
+
+
+def _run_epoch(
+    model: nn.Module,
+    loader: DataLoader,
+    criterion: nn.Module,
+    device: torch.device,
+    optimizer: torch.optim.Optimizer | None = None,
+    scaler: torch.amp.GradScaler | None = None,
+    use_amp: bool = False,
+    grad_clip: float = 1.0,
+) -> dict[str, float]:
+    """Esegue un'epoca di training (se optimizer != None) o di validazione."""
+    is_train = optimizer is not None
+    model.train(is_train)
+
+    total_loss = 0.0
+    total_samples = 0
+    all_logits: list[torch.Tensor] = []
+    all_targets: list[torch.Tensor] = []
+
+    context = torch.enable_grad() if is_train else torch.inference_mode()
+    with context:
+        for clips, labels in loader:
+            clips = clips.to(device, non_blocking=(device.type == "cuda"))
+            targets = labels.float().view(-1, 1).to(device, non_blocking=(device.type == "cuda"))
+
+            if is_train:
+                optimizer.zero_grad(set_to_none=True)
+
+            with torch.amp.autocast(device_type=device.type, enabled=use_amp):
+                logits = model(clips)
+                loss = criterion(logits, targets)
+
+            if is_train:
+                assert optimizer is not None
+                if scaler is not None and use_amp:
+                    scaler.scale(loss).backward()
+                    scaler.unscale_(optimizer)
+                    nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+                    scaler.step(optimizer)
+                    scaler.update()
+                else:
+                    loss.backward()
+                    nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+                    optimizer.step()
+
+            batch_size = targets.size(0)
+            total_loss += float(loss.item()) * batch_size
+            total_samples += batch_size
+            all_logits.append(logits.detach().cpu())
+            all_targets.append(targets.detach().cpu())
+
+    avg_loss = total_loss / max(1, total_samples)
+    metrics = _compute_binary_metrics(torch.cat(all_logits), torch.cat(all_targets))
+    metrics["loss"] = avg_loss
+    return metrics
+
+
+def _run_stage(
+    stage_label: str,
+    model: nn.Module,
+    train_loader: DataLoader,
+    val_loader: DataLoader,
+    criterion: nn.Module,
+    optimizer: torch.optim.Optimizer,
+    scheduler: torch.optim.lr_scheduler.LRScheduler | None,
+    epochs: int,
+    device: torch.device,
+    use_amp: bool,
+    patience: int,
+) -> tuple[dict[str, torch.Tensor], dict[str, float]]:
+    """Esegue piu' epoche per uno stadio salvando i pesi con miglior val_loss."""
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp) if device.type == "cuda" else None
+    best_val_loss = float("inf")
+    best_metrics: dict[str, float] = {}
+    best_state = copy.deepcopy(model.state_dict())
+    no_improve = 0
+
+    for epoch in range(1, epochs + 1):
+        t0 = time.perf_counter()
+        train_m = _run_epoch(
+            model, train_loader, criterion, device, optimizer=optimizer, scaler=scaler, use_amp=use_amp
+        )
+        val_m = _run_epoch(model, val_loader, criterion, device, use_amp=use_amp)
+        if scheduler is not None:
+            scheduler.step()
+
+        dt = time.perf_counter() - t0
+        print(
+            f"[{stage_label} {epoch:02d}/{epochs:02d}] "
+            f"train_loss={train_m['loss']:.4f} f1={train_m['f1']:.3f} | "
+            f"val_loss={val_m['loss']:.4f} f1={val_m['f1']:.3f} "
+            f"P={val_m['precision']:.3f} R={val_m['recall']:.3f} ({dt:.1f}s)"
+        )
+
+        if val_m["loss"] < best_val_loss:
+            best_val_loss = val_m["loss"]
+            best_metrics = dict(val_m)
+            best_state = copy.deepcopy(model.state_dict())
+            no_improve = 0
+        else:
+            no_improve += 1
+            if patience > 0 and no_improve >= patience:
+                print(f"[{stage_label}] Early stopping all'epoca {epoch} (patience={patience}).")
+                break
+
+    model.load_state_dict(best_state)
+    return best_state, best_metrics
+
+
+def _build_dry_run_loaders(
+    img_size: int, batch_size: int, seed: int
+) -> tuple[DataLoader, DataLoader]:
+    """Crea un mini-dataset sintetico (B, 3, CLIP_LEN, H, W) per testare la pipeline."""
+    gen = torch.Generator().manual_seed(seed)
+    n_train, n_val = max(batch_size * 2, 8), max(batch_size, 4)
+
+    def _make_split(n: int) -> TensorDataset:
+        clips = torch.randn(n, 3, config.CLIP_LEN, img_size, img_size, generator=gen)
+        labels = torch.randint(0, 2, (n,), generator=gen).float()
+        return TensorDataset(clips, labels)
+
+    return (
+        DataLoader(_make_split(n_train), batch_size=batch_size, shuffle=True),
+        DataLoader(_make_split(n_val), batch_size=batch_size, shuffle=False),
+    )
+
+
+def _load_dataloaders(
+    args: argparse.Namespace,
+    img_size: int,
+    mean: tuple[float, float, float],
+    std: tuple[float, float, float],
+) -> tuple[DataLoader, DataLoader]:
+    """Carica i DataLoader reali da src.dataset (o sintetici con --dry-run)."""
+    if args.dry_run:
+        print(f"[DRY-RUN] Uso clip sintetiche (3 x {config.CLIP_LEN} x {img_size} x {img_size}).")
+        return _build_dry_run_loaders(img_size=img_size, batch_size=args.batch_size, seed=args.seed)
+
+    try:
+        from src import dataset as dataset_mod
+    except Exception as exc:
+        raise RuntimeError(f"Impossibile importare src.dataset: {exc}") from exc
+
+    if not hasattr(dataset_mod, "build_dataloaders"):
+        raise RuntimeError(
+            "src/dataset.py non espone ancora `build_dataloaders(...)` (compito di Persona 1). "
+            "Per verificare train.py senza dataset reale, lancia con `--dry-run`."
+        )
+
+    return dataset_mod.build_dataloaders(
+        batch_size=args.batch_size,
+        img_size=img_size,
+        num_workers=args.num_workers,
+        seed=args.seed,
+        holdout_frac=config.HOLDOUT_FRAC,
+        use_cache=args.use_cache,
+        mean=mean,
+        std=std,
+    )
+
+
+def _default_output_path(model_name: str, dry_run: bool) -> Path:
+    short = model_name.replace("_18", "").replace("_v2_s", "_v2s")
+    suffix = "_dryrun.pt" if dry_run else "_v1.pt"
+    return config.WEIGHTS_DIR / f"{short}{suffix}"
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Fine-tuning a 2 stadi Action Recognition")
+    parser.add_argument("--model", default="r2plus1d_18", choices=sorted(MODEL_REGISTRY))
+    parser.add_argument("--img-size", type=int, default=None, help="Override lato frame (112/224)")
+    parser.add_argument("--batch-size", type=int, default=16)
+    parser.add_argument("--epochs-head", type=int, default=4, help="Epoche Stadio A (solo testa)")
+    parser.add_argument("--epochs-ft", type=int, default=15, help="Epoche Stadio B (fine-tuning)")
+    parser.add_argument("--head-lr", type=float, default=1e-3, help="LR testa Stadio A")
+    parser.add_argument("--backbone-lr", type=float, default=3e-5, help="LR backbone Stadio B")
+    parser.add_argument("--ft-head-lr", type=float, default=3e-4, help="LR testa Stadio B")
+    parser.add_argument("--weight-decay", type=float, default=1e-4)
+    parser.add_argument("--dropout", type=float, default=0.3)
+    parser.add_argument("--patience", type=int, default=5, help="Early stopping Stadio B (0=off)")
+    parser.add_argument("--num-workers", type=int, default=2)
+    parser.add_argument("--seed", type=int, default=config.SEED)
+    parser.add_argument("--use-cache", action="store_true", help="Usa cache frame su disco (Colab)")
+    parser.add_argument("--no-pretrained", action="store_true", help="Inizializza senza download")
+    parser.add_argument("--dry-run", action="store_true", help="Test rapido con batch sintetici")
+    parser.add_argument("--output", type=Path, default=None, help="Percorso checkpoint .pt")
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    set_seed(args.seed)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    use_amp = device.type == "cuda"
+    spec = get_model_spec(args.model)
+    img_size = args.img_size or spec.img_size
+    out_path = args.output or _default_output_path(args.model, args.dry_run)
+
+    print(f"Device: {device} | AMP: {use_amp} | Modello: {args.model} | Input: {config.CLIP_LEN}x{img_size}x{img_size}")
+    train_loader, val_loader = _load_dataloaders(
+        args, img_size=img_size, mean=spec.mean, std=spec.std
+    )
+
+    model = build_action_model(
+        name=args.model,
+        pretrained=not args.no_pretrained,
+        num_classes=1,
+        dropout=args.dropout,
+    ).to(device)
+    criterion = nn.BCEWithLogitsLoss()
+
+    best_metrics: dict[str, float] = {}
+
+    # Stadio A: warm-up della sola testa finale
+    if args.epochs_head > 0:
+        set_trainable_stage(model, args.model, "head")
+        trainable, total = count_parameters(model)
+        print(f"\n--- Stadio A (head warm-up) | params addestrabili: {trainable:,}/{total:,} ---")
+        opt_head = torch.optim.AdamW(
+            get_optimizer_param_groups(model, args.model, 0.0, args.head_lr, args.weight_decay)
+        )
+        _, best_metrics = _run_stage(
+            "StageA",
+            model,
+            train_loader,
+            val_loader,
+            criterion,
+            opt_head,
+            scheduler=None,
+            epochs=args.epochs_head,
+            device=device,
+            use_amp=use_amp,
+            patience=0,
+        )
+
+    # Stadio B: fine-tuning selettivo blocchi profondi + testa
+    if args.epochs_ft > 0:
+        set_trainable_stage(model, args.model, "partial")
+        trainable, total = count_parameters(model)
+        print(f"\n--- Stadio B (fine-tuning selettivo) | params addestrabili: {trainable:,}/{total:,} ---")
+        opt_ft = torch.optim.AdamW(
+            get_optimizer_param_groups(
+                model, args.model, args.backbone_lr, args.ft_head_lr, args.weight_decay
+            )
+        )
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            opt_ft, T_max=args.epochs_ft, eta_min=1e-6
+        )
+        _, best_metrics = _run_stage(
+            "StageB",
+            model,
+            train_loader,
+            val_loader,
+            criterion,
+            opt_ft,
+            scheduler=scheduler,
+            epochs=args.epochs_ft,
+            device=device,
+            use_amp=use_amp,
+            patience=args.patience,
+        )
+
+    cfg_snapshot: dict[str, Any] = {
+        "clip_len": config.CLIP_LEN,
+        "target_fps": config.TARGET_FPS,
+        "img_size": img_size,
+        "mean": list(spec.mean),
+        "std": list(spec.std),
+        "threshold": config.THRESHOLD,
+        "stride_sec": config.STRIDE_SEC,
+        "onset_rule": config.ONSET_RULE,
+    }
+    saved = save_checkpoint(
+        out_path,
+        model,
+        model_name=args.model,
+        num_classes=1,
+        dropout=args.dropout,
+        config_dict=cfg_snapshot,
+        extra={"val_metrics": best_metrics, "dry_run": args.dry_run},
+    )
+    print(f"\nCheckpoint salvato in: {saved}")
+
+
+if __name__ == "__main__":
+    main()
