@@ -162,18 +162,34 @@ def main() -> None:
         video_paths = video_paths[: args.max_videos]
         gt = {vp.stem: gt[vp.stem] for vp in video_paths if vp.stem in gt}
 
-    print(f"Modello: {weights_path.name} su {device} | Video valutati: {len(video_paths)}\n")
+    print(f"Modello: {weights_path.name} su {device} | Video valutati: {len(video_paths)}")
+    if device.type != "cuda":
+        print("[AVVISO] Stai girando su CPU! Su Colab attiva Runtime -> GPU T4 per completare 10x piu' velocemente.\n")
+    else:
+        print()
 
-    # 1. Estrazione chunk base senza YOLO (per E01 e Step 1A)
+    # 1. Estrazione chunk base senza YOLO (per E01, Step 1A e sweep senza gating)
     print("[1/3] Estrazione score grezzi senza YOLO (E01 / Step 1A)...")
     base_chunks, vram_base = _extract_video_chunks(video_paths, model, meta, device, detector=None)
 
-    print("\n--- RISULTATI STEP 1A (Solo Post-Processing) ---")
+    print("\n--- RISULTATI STEP 1A (Solo Post-Processing senza YOLO) ---")
     m_e01 = _score_from_chunks(base_chunks, gt, 0.50, 1, False, gpu_gib=vram_base)
     _print_row("E01 baseline (k=1, smooth=False)", m_e01)
 
     m_1a = _score_from_chunks(base_chunks, gt, 0.50, 1, True, gpu_gib=vram_base)
     _print_row("1A smooth_prev=True (thr=0.50)", m_1a)
+
+    best_no_yolo_m = m_e01
+    best_no_yolo_cfg = (0.50, 1, False)
+    for thr in (0.45, 0.55, 0.60, 0.65, 0.70, 0.75):
+        m_ny = _score_from_chunks(base_chunks, gt, thr, 1, False, gpu_gib=vram_base)
+        _print_row(f"1A-thr (no YOLO) thr={thr:.2f}", m_ny)
+        if (m_ny["f1"], -(m_ny["delay_abs_mean"] or 99.0)) > (
+            best_no_yolo_m["f1"], -(best_no_yolo_m["delay_abs_mean"] or 99.0)
+        ):
+            best_no_yolo_m = m_ny
+            best_no_yolo_cfg = (thr, 1, False)
+    print(f"=> Miglior senza YOLO: thr={best_no_yolo_cfg[0]:.2f} (F1={best_no_yolo_m['f1']:.4f})")
 
     # 2. Step 1B + 1C su yolov8n + ByteTrack
     print("\n[2/3] Estrazione con YOLOv8n + ByteTrack (Step 1B / 1C)...")
@@ -209,7 +225,6 @@ def main() -> None:
     best_det, best_trk = "yolov8n.pt", "bytetrack.yaml"
     best_chunks = v8n_chunks
     best_vram = vram_v8n
-    all_records: list[dict[str, Any]] = []
 
     if not args.skip_detector_sweep:
         print("\n[3/3] Confronto Detector x Tracker (Step 1D)...")
@@ -231,7 +246,7 @@ def main() -> None:
                     chunks_det, gt, best_thr, best_k, best_smooth, gpu_gib=vram_det
                 )
             det_results[det_name] = (m_det, chunks_det, vram_det)
-            all_records.append({"name": f"1D-det {det_name}+{tracker0}", **m_det})
+            _print_row(f"1D-det {det_name}+{tracker0}", m_det)
 
         best_det = max(det_results, key=lambda k: (det_results[k][0]["f1"], -(det_results[k][0]["delay_abs_mean"] or 99.0)))
         best_chunks, best_vram = det_results[best_det][1], det_results[best_det][2]
@@ -250,7 +265,7 @@ def main() -> None:
             m_trk = _score_from_chunks(
                 chunks_trk, gt, best_thr, best_k, best_smooth, gpu_gib=vram_trk
             )
-            all_records.append({"name": f"1D-trk {best_det}+{trk_name}", **m_trk})
+            _print_row(f"1D-trk {best_det}+{trk_name}", m_trk)
             if (m_trk["f1"], -(m_trk["delay_abs_mean"] or 99.0)) > (
                 best_overall_m["f1"], -(best_overall_m["delay_abs_mean"] or 99.0)
             ):
@@ -258,10 +273,6 @@ def main() -> None:
                 best_trk = trk_name
                 best_chunks = chunks_trk
                 best_vram = vram_trk
-
-        print("\n--- RISULTATI STEP 1D (Detector & Tracker) ---")
-        for rec in all_records:
-            _print_row(rec["name"], rec)
 
     # Salvataggio ufficiale del miglior risultato v2a
     final_m = _score_from_chunks(

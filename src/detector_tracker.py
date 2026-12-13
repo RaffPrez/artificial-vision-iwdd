@@ -52,6 +52,9 @@ class TrackedObject:
 def resolve_yolo_weights(weights: str | Path | None = None, yolo_world: bool = False) -> str:
     """Risolve il percorso pesi YOLO privilegiando i file locali in weights/."""
     if weights is not None:
+        p = Path(weights)
+        if not p.is_file() and p.parent == Path("."):
+            return str(config.WEIGHTS_DIR / p.name)
         return str(weights)
     if yolo_world:
         for candidate in ("yoloworld_iwdd.pt", "yolov8s-worldv2.pt"):
