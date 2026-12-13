@@ -326,7 +326,8 @@ class IWDDClipDataset(Dataset):
 
         self.cache_dir: Path | None = None
         if use_cache:
-            root_cache = cache_dir or (config.CACHE_DIR / f"fps{int(self.target_fps)}_s{self.decode_size}")
+            base_cache = Path(cache_dir) if cache_dir is not None else config.CACHE_DIR
+            root_cache = base_cache / f"fps{int(self.target_fps)}_s{self.decode_size}"
             self.cache_dir = root_cache
             for rec in records:
                 _ensure_cached_video(rec, root_cache, self.target_fps, self.decode_size)
@@ -402,6 +403,24 @@ class IWDDClipDataset(Dataset):
         return clip_norm, label_t
 
 
+def _limit_records_balanced(
+    records: Sequence[VideoRecord], max_videos: int, seed: int
+) -> list[VideoRecord]:
+    """Seleziona un sottoinsieme bilanciato positivi/negativi per prove rapide."""
+    if max_videos <= 0 or max_videos >= len(records):
+        return list(records)
+    rng = random.Random(seed)
+    pos = [r for r in records if r.is_positive]
+    neg = [r for r in records if not r.is_positive]
+    rng.shuffle(pos)
+    rng.shuffle(neg)
+    n_pos = min(len(pos), max_videos // 2)
+    n_neg = min(len(neg), max_videos - n_pos)
+    subset = pos[:n_pos] + neg[:n_neg]
+    subset.sort(key=lambda r: r.stem)
+    return subset
+
+
 def build_dataloaders(
     batch_size: int = 16,
     img_size: int = config.IMG_SIZE,
@@ -411,9 +430,13 @@ def build_dataloaders(
     use_cache: bool = False,
     mean: Sequence[float] = config.MEAN,
     std: Sequence[float] = config.STD,
+    max_videos: int | None = None,
+    cache_dir: Path | None = None,
 ) -> tuple[DataLoader, DataLoader]:
     """Costruisce train_loader e val_loader dallo split interno di dataset/train/."""
     records = load_video_records(config.TRAIN_DIR)
+    if max_videos is not None:
+        records = _limit_records_balanced(records, max_videos=max_videos, seed=seed)
     train_recs, val_recs = split_records_stratified(records, holdout_frac=holdout_frac, seed=seed)
 
     train_ds = IWDDClipDataset(
@@ -423,6 +446,7 @@ def build_dataloaders(
         std=std,
         is_train=True,
         use_cache=use_cache,
+        cache_dir=cache_dir,
         seed=seed,
     )
     val_ds = IWDDClipDataset(
@@ -432,6 +456,7 @@ def build_dataloaders(
         std=std,
         is_train=False,
         use_cache=use_cache,
+        cache_dir=cache_dir,
         seed=seed,
     )
 

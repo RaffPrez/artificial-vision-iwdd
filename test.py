@@ -144,7 +144,7 @@ def analyze_video_streaming(
                 tracks_now = detector.update(frame_bgr)
                 last_tracks = tracks_now
                 ran_yolo_this_frame = True
-                if tracks_now:
+                if any(not o.is_waste for o in tracks_now):
                     chunk_has_actor = True
 
             # Campiona al passo temporale TARGET_FPS gestendo video da 6 a 60 fps
@@ -231,6 +231,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--smooth-prev", action="store_true", default=config.SMOOTH_PREV)
     parser.add_argument("--stride-sec", type=float, default=None)
     parser.add_argument("--use-yolo", action="store_true", help="Abilita gating YOLO + ByteTrack")
+    parser.add_argument("--yolo-world", action="store_true", help="Usa YOLO-World (attori + rifiuti)")
     parser.add_argument("--yolo-weights", type=str, default=None, help="Pesi YOLO locali")
     parser.add_argument("--tracker", type=str, default="bytetrack.yaml")
     parser.add_argument("--verbose", action="store_true", help="Stampa punteggi chunk per chunk")
@@ -253,6 +254,7 @@ def main() -> None:
             weights=args.yolo_weights,
             tracker=args.tracker,
             device="0" if device.type == "cuda" else "cpu",
+            yolo_world=args.yolo_world,
         )
 
     postprocessor = OnlineDumpingPostprocessor(
@@ -261,6 +263,9 @@ def main() -> None:
         smooth_prev=args.smooth_prev,
         onset_rule=config.ONSET_RULE,
     )
+
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
 
     video_files = sorted(
         p for p in videos_dir.iterdir() if p.is_file() and p.suffix.lower() == ".mp4"
@@ -283,6 +288,10 @@ def main() -> None:
                 f.write(str(onset))
         if args.verbose:
             print(f"=> {video_path.name}: scritto {out_txt.name} = {onset!r}")
+
+    if device.type == "cuda":
+        peak_gib = torch.cuda.max_memory_allocated(device) / (1024 ** 3)
+        print(f"Peak GPU VRAM: {peak_gib:.4f} GiB")
 
 
 if __name__ == "__main__":

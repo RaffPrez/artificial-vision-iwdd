@@ -12,7 +12,7 @@ import copy
 import random
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import torch
 import torch.nn as nn
@@ -128,6 +128,7 @@ def _run_stage(
     device: torch.device,
     use_amp: bool,
     patience: int,
+    on_best: Callable[[dict[str, float]], None] | None = None,
 ) -> tuple[dict[str, torch.Tensor], dict[str, float]]:
     """Esegue piu' epoche per uno stadio salvando i pesi con miglior val_loss."""
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp) if device.type == "cuda" else None
@@ -158,6 +159,8 @@ def _run_stage(
             best_metrics = dict(val_m)
             best_state = copy.deepcopy(model.state_dict())
             no_improve = 0
+            if on_best is not None:
+                on_best(best_metrics)
         else:
             no_improve += 1
             if patience > 0 and no_improve >= patience:
@@ -217,6 +220,8 @@ def _load_dataloaders(
         use_cache=args.use_cache,
         mean=mean,
         std=std,
+        max_videos=args.max_videos,
+        cache_dir=args.cache_dir,
     )
 
 
@@ -242,6 +247,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num-workers", type=int, default=2)
     parser.add_argument("--seed", type=int, default=config.SEED)
     parser.add_argument("--use-cache", action="store_true", help="Usa cache frame su disco (Colab)")
+    parser.add_argument("--cache-dir", type=Path, default=None, help="Cartella cache (es. su Google Drive)")
+    parser.add_argument("--max-videos", type=int, default=None, help="Limita i video per test rapidi")
     parser.add_argument("--no-pretrained", action="store_true", help="Inizializza senza download")
     parser.add_argument("--dry-run", action="store_true", help="Test rapido con batch sintetici")
     parser.add_argument("--output", type=Path, default=None, help="Percorso checkpoint .pt")
@@ -271,6 +278,28 @@ def main() -> None:
     ).to(device)
     criterion = nn.BCEWithLogitsLoss()
 
+    cfg_snapshot: dict[str, Any] = {
+        "clip_len": config.CLIP_LEN,
+        "target_fps": config.TARGET_FPS,
+        "img_size": img_size,
+        "mean": list(spec.mean),
+        "std": list(spec.std),
+        "threshold": config.THRESHOLD,
+        "stride_sec": config.STRIDE_SEC,
+        "onset_rule": config.ONSET_RULE,
+    }
+
+    def _save_best(metrics: dict[str, float]) -> None:
+        save_checkpoint(
+            out_path,
+            model,
+            model_name=args.model,
+            num_classes=1,
+            dropout=args.dropout,
+            config_dict=cfg_snapshot,
+            extra={"val_metrics": metrics, "dry_run": args.dry_run},
+        )
+
     best_metrics: dict[str, float] = {}
 
     # Stadio A: warm-up della sola testa finale
@@ -293,6 +322,7 @@ def main() -> None:
             device=device,
             use_amp=use_amp,
             patience=0,
+            on_best=_save_best,
         )
 
     # Stadio B: fine-tuning selettivo blocchi profondi + testa
@@ -320,18 +350,9 @@ def main() -> None:
             device=device,
             use_amp=use_amp,
             patience=args.patience,
+            on_best=_save_best,
         )
 
-    cfg_snapshot: dict[str, Any] = {
-        "clip_len": config.CLIP_LEN,
-        "target_fps": config.TARGET_FPS,
-        "img_size": img_size,
-        "mean": list(spec.mean),
-        "std": list(spec.std),
-        "threshold": config.THRESHOLD,
-        "stride_sec": config.STRIDE_SEC,
-        "onset_rule": config.ONSET_RULE,
-    }
     saved = save_checkpoint(
         out_path,
         model,
