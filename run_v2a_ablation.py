@@ -181,7 +181,7 @@ def main() -> None:
 
     best_no_yolo_m = m_e01
     best_no_yolo_cfg = (0.50, 1, False)
-    for thr in (0.45, 0.55, 0.60, 0.65, 0.70, 0.75):
+    for thr in (0.45, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80):
         m_ny = _score_from_chunks(base_chunks, gt, thr, 1, False, gpu_gib=vram_base)
         _print_row(f"1A-thr (no YOLO) thr={thr:.2f}", m_ny)
         if (m_ny["f1"], -(m_ny["delay_abs_mean"] or 99.0)) > (
@@ -208,7 +208,7 @@ def main() -> None:
     best_m = m_1b
     for smooth in (True, False):
         for k in (1, 2):
-            for thr in (0.45, 0.50, 0.55, 0.60, 0.65):
+            for thr in (0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75):
                 m = _score_from_chunks(v8n_chunks, gt, thr, k, smooth, gpu_gib=vram_v8n)
                 tag = f"1C thr={thr:.2f} k={k} sm={int(smooth)}"
                 _print_row(tag, m)
@@ -274,28 +274,46 @@ def main() -> None:
                 best_chunks = chunks_trk
                 best_vram = vram_trk
 
-    # Salvataggio ufficiale del miglior risultato v2a
+    # Salvataggio ufficiale del miglior risultato (tra con-YOLO e senza-YOLO)
+    use_no_yolo_winner = (best_no_yolo_m["f1"], -(best_no_yolo_m["delay_abs_mean"] or 99.0)) >= (
+        best_m["f1"], -(best_m["delay_abs_mean"] or 99.0)
+    )
+    if args.skip_detector_sweep and use_no_yolo_winner:
+        final_det, final_trk = "none", "none"
+        final_thr, final_k, final_smooth = best_no_yolo_cfg
+        final_chunks, final_vram = base_chunks, vram_base
+    elif not args.skip_detector_sweep and (best_no_yolo_m["f1"], -(best_no_yolo_m["delay_abs_mean"] or 99.0)) > (
+        best_overall_m["f1"], -(best_overall_m["delay_abs_mean"] or 99.0)
+    ):
+        final_det, final_trk = "none", "none"
+        final_thr, final_k, final_smooth = best_no_yolo_cfg
+        final_chunks, final_vram = base_chunks, vram_base
+    else:
+        final_det, final_trk = best_det, best_trk
+        final_thr, final_k, final_smooth = best_thr, best_k, best_smooth
+        final_chunks, final_vram = best_chunks, best_vram
+
     final_m = _score_from_chunks(
-        best_chunks,
+        final_chunks,
         gt,
-        best_thr,
-        best_k,
-        best_smooth,
-        gpu_gib=best_vram,
+        final_thr,
+        final_k,
+        final_smooth,
+        gpu_gib=final_vram,
         write_dir=args.out_dir,
     )
     summary_payload = {
-        "best_detector": best_det,
-        "best_tracker": best_trk,
-        "threshold": best_thr,
-        "persistence_k": best_k,
-        "smooth_prev": best_smooth,
+        "best_detector": final_det,
+        "best_tracker": final_trk,
+        "threshold": final_thr,
+        "persistence_k": final_k,
+        "smooth_prev": final_smooth,
         "metrics": final_m,
     }
     (args.out_dir / "v2a_best_summary.json").write_text(
         json.dumps(summary_payload, indent=2), encoding="utf-8"
     )
-    print(f"\nMiglior v2a salvato in {args.out_dir}: {best_det} + {best_trk} | F1={final_m['f1']:.4f}")
+    print(f"\nMiglior risultato salvato in {args.out_dir}: det={final_det} trk={final_trk} thr={final_thr} | F1={final_m['f1']:.4f}")
 
     # Verifica anti-overfitting opzionale sull'holdout interno di train/
     if args.check_holdout:
@@ -305,16 +323,20 @@ def main() -> None:
         holdout_paths = [r.video_path for r in holdout_recs]
         holdout_gt = ev.load_ground_truth(str(config.TRAIN_DIR / "labels"))
         holdout_gt = {r.stem: holdout_gt[r.stem] for r in holdout_recs}
-        det_hold = ActorDetectorTracker(
-            weights=best_det,
-            tracker=best_trk,
-            device="0" if device.type == "cuda" else "cpu",
+        det_hold = (
+            ActorDetectorTracker(
+                weights=final_det,
+                tracker=final_trk,
+                device="0" if device.type == "cuda" else "cpu",
+            )
+            if final_det != "none"
+            else None
         )
         hold_chunks, hold_vram = _extract_video_chunks(holdout_paths, model, meta, device, detector=det_hold)
         m_hold_base = _score_from_chunks(hold_chunks, holdout_gt, 0.50, 1, False, gpu_gib=hold_vram)
-        m_hold_best = _score_from_chunks(hold_chunks, holdout_gt, best_thr, best_k, best_smooth, gpu_gib=hold_vram)
+        m_hold_best = _score_from_chunks(hold_chunks, holdout_gt, final_thr, final_k, final_smooth, gpu_gib=hold_vram)
         _print_row("Holdout baseline (0.50, k=1)", m_hold_base)
-        _print_row("Holdout best v2a", m_hold_best)
+        _print_row("Holdout best config", m_hold_best)
 
 
 if __name__ == "__main__":

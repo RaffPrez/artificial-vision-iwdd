@@ -128,11 +128,18 @@ def analyze_video_streaming(
     last_timestamp = 0.0
     frame_idx = 0
 
+    need_every_frame = yolo_every_frame or (frame_callback is not None)
+
     try:
         while True:
-            ret, frame_bgr = cap.read()
-            if not ret or frame_bgr is None:
-                break
+            if need_every_frame:
+                ret, frame_bgr = cap.read()
+                if not ret or frame_bgr is None:
+                    break
+            else:
+                if not cap.grab():
+                    break
+                frame_bgr = None
 
             timestamp_sec = frame_idx / fps
             last_timestamp = timestamp_sec
@@ -141,6 +148,7 @@ def analyze_video_streaming(
             tracks_now: list[TrackedObject] = []
             ran_yolo_this_frame = False
             if detector is not None and yolo_every_frame:
+                assert frame_bgr is not None
                 tracks_now = detector.update(frame_bgr)
                 last_tracks = tracks_now
                 ran_yolo_this_frame = True
@@ -149,11 +157,15 @@ def analyze_video_streaming(
 
             # Campiona al passo temporale TARGET_FPS gestendo video da 6 a 60 fps
             while timestamp_sec + 1e-6 >= next_sample_t:
+                if frame_bgr is None:
+                    ok, frame_bgr = cap.retrieve()
+                    if not ok or frame_bgr is None:
+                        break
                 if detector is not None and not ran_yolo_this_frame:
                     tracks_now = detector.update(frame_bgr)
                     last_tracks = tracks_now
                     ran_yolo_this_frame = True
-                    if tracks_now:
+                    if any(not o.is_waste for o in tracks_now):
                         chunk_has_actor = True
 
                 rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
@@ -182,6 +194,7 @@ def analyze_video_streaming(
                     chunk_has_actor = False
 
             if frame_callback is not None:
+                assert frame_bgr is not None
                 frame_callback(
                     frame_bgr,
                     timestamp_sec,
