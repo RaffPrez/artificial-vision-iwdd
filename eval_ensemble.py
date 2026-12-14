@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,7 @@ def _extract_model_chunks(
     model: torch.nn.Module,
     meta: dict[str, Any],
     device: torch.device,
+    stride_sec: float | None = None,
 ) -> dict[str, list[tuple[float, float, float]]]:
     """Restituisce {stem: [(t_start, t_end, raw_prob), ...]} per tutti i video."""
     out: dict[str, list[tuple[float, float, float]]] = {}
@@ -45,6 +47,7 @@ def _extract_model_chunks(
             device=device,
             postprocessor=pp,
             detector=None,
+            stride_sec=stride_sec,
             verbose=False,
         )
         out[vp.stem] = [(d.t_start, d.t_end, d.raw_prob) for d in decisions]
@@ -80,26 +83,36 @@ def _score_chunks(
     gpu_gib: float | None = None,
     write_dir: Path | None = None,
 ) -> dict[str, Any]:
-    preds: dict[str, int | None] = {}
-    for stem, chunks in video_chunks.items():
-        pp = OnlineDumpingPostprocessor(
-            threshold=threshold,
-            persistence_k=1,
-            smooth_prev=False,
-            onset_rule=config.ONSET_RULE,
-        )
-        for t_start, t_end, prob in chunks:
-            pp.update(prob, t_start=t_start, t_end=t_end)
-        preds[stem] = pp.onset
+    def _run_eval(out_dir: Path) -> dict[str, Any]:
+        for stem, chunks in video_chunks.items():
+            pp = OnlineDumpingPostprocessor(
+                threshold=threshold,
+                persistence_k=1,
+                smooth_prev=False,
+                onset_rule=config.ONSET_RULE,
+            )
+            for t_start, t_end, prob in chunks:
+                pp.update(prob, t_start=t_start, t_end=t_end)
+            with (out_dir / f"{stem}.txt").open("w", encoding="utf-8") as f:
+                if pp.onset is not None:
+                    f.write(str(pp.onset))
+
+        evals = [
+            ev.evaluate_video(s, d, str(out_dir), delta_t=5.0, t_max=10.0)
+            for s, d in gt.items()
+        ]
+        summary = ev.compute_metrics(evals, t_max=10.0, m_target=2.0, gpu_gib=gpu_gib)
+        summary["by_event_type"] = ev.group_breakdown(evals, "event_type", t_max=10.0, m_target=2.0)
+        summary["by_time_of_day"] = ev.group_breakdown(evals, "time_of_day", t_max=10.0, m_target=2.0)
+        summary["gpu_gib"] = gpu_gib
+        return summary
 
     if write_dir is not None:
         write_dir.mkdir(parents=True, exist_ok=True)
-        for stem, onset in preds.items():
-            with (write_dir / f"{stem}.txt").open("w", encoding="utf-8") as f:
-                if onset is not None:
-                    f.write(str(onset))
+        return _run_eval(write_dir)
 
-    return ev.evaluate(gt, preds, gpu_gib=gpu_gib)
+    with tempfile.TemporaryDirectory() as tmp:
+        return _run_eval(Path(tmp))
 
 
 def _fmt_row(name: str, m: dict[str, Any]) -> str:
@@ -108,9 +121,10 @@ def _fmt_row(name: str, m: dict[str, Any]) -> str:
     dy_r = m["by_event_type"].get("dynamic dumping", {}).get("recall", 0.0)
     day_f1 = m["by_time_of_day"].get("day", {}).get("f1", 0.0)
     night_f1 = m["by_time_of_day"].get("night", {}).get("f1", 0.0)
-    early = m["breakdown"]["mislocalized_early"]
-    fa = m["breakdown"]["false_alarm"]
-    missed = m["breakdown"]["missed"]
+    sc = m.get("status_counts", {})
+    early = sc.get("mislocalized_early", 0)
+    fa = sc.get("false_alarm", 0)
+    missed = sc.get("missed", 0)
     vram = f"{m['gpu_gib']:.3f}G" if m.get("gpu_gib") is not None else "CPU"
     return (
         f"{name:<32} | F1={m['f1']:.4f} | P={m['precision']:.3f} R={m['recall']:.3f} | "
@@ -131,6 +145,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--videos", type=Path, default=config.VAL_DIR / "videos")
     parser.add_argument("--labels", type=Path, default=config.VAL_DIR / "labels")
     parser.add_argument("--train-dir", type=Path, default=config.TRAIN_DIR)
+    parser.add_argument("--stride-sec", type=float, default=None, help="Stride temporale (default 3.2s; prova 1.6s per overlap 50%)")
     parser.add_argument("--out-dir", type=Path, default=Path("results_ensemble_v2"))
     return parser.parse_args()
 
@@ -160,9 +175,9 @@ def main() -> None:
 
     print(f"\n[1/2] Estrazione su HOLDOUT ({len(holdout_paths)} video di train/)...")
     print(f"  -> {name_a}...")
-    hold_a = _extract_model_chunks(holdout_paths, model_a, meta_a, device)
+    hold_a = _extract_model_chunks(holdout_paths, model_a, meta_a, device, stride_sec=args.stride_sec)
     print(f"  -> {name_b}...")
-    hold_b = _extract_model_chunks(holdout_paths, model_b, meta_b, device)
+    hold_b = _extract_model_chunks(holdout_paths, model_b, meta_b, device, stride_sec=args.stride_sec)
     peak_gib = torch.cuda.max_memory_allocated(device) / (1024 ** 3) if device.type == "cuda" else None
 
     print("\n--- RISULTATI SU HOLDOUT (80 video — qui si sceglie la config!) ---")
@@ -196,9 +211,9 @@ def main() -> None:
 
     print(f"\n[2/2] Verifica pulita su VAL ({len(val_paths)} video)...")
     print(f"  -> {name_a}...")
-    val_a = _extract_model_chunks(val_paths, model_a, meta_a, device)
+    val_a = _extract_model_chunks(val_paths, model_a, meta_a, device, stride_sec=args.stride_sec)
     print(f"  -> {name_b}...")
-    val_b = _extract_model_chunks(val_paths, model_b, meta_b, device)
+    val_b = _extract_model_chunks(val_paths, model_b, meta_b, device, stride_sec=args.stride_sec)
     peak_gib = torch.cuda.max_memory_allocated(device) / (1024 ** 3) if device.type == "cuda" else None
 
     val_ens_50 = _blend_chunks(val_a, val_b, 0.5, 0.5)
