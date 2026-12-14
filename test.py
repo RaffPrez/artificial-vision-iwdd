@@ -30,9 +30,10 @@ def resolve_action_weights(weights_arg: str | Path | None) -> Path:
             raise FileNotFoundError(f"Checkpoint non trovato: {p}")
         return p
 
-    preferred = config.WEIGHTS_DIR / "r2plus1d_v1.pt"
-    if preferred.is_file():
-        return preferred
+    for name in ("s3d_v2.pt", "r2plus1d_v2.pt", "r2plus1d_v1.pt"):
+        preferred = config.WEIGHTS_DIR / name
+        if preferred.is_file():
+            return preferred
 
     candidates = sorted(
         p for p in config.WEIGHTS_DIR.glob("*.pt") if not p.name.lower().startswith("yolo")
@@ -44,6 +45,19 @@ def resolve_action_weights(weights_arg: str | Path | None) -> Path:
         f"Nessun file pesi action (.pt) trovato in {config.WEIGHTS_DIR}. "
         "Copia i pesi da Colab o passa --weights <percorso.pt>."
     )
+
+
+def resolve_action_weights_list(
+    weights_arg: list[str] | str | Path | None,
+) -> list[Path]:
+    """Risolve uno o piu' checkpoint action (supporta singolo modello o ensemble)."""
+    if weights_arg is None:
+        return [resolve_action_weights(None)]
+    if isinstance(weights_arg, (str, Path)):
+        return [resolve_action_weights(weights_arg)]
+    if len(weights_arg) == 0:
+        return [resolve_action_weights(None)]
+    return [resolve_action_weights(w) for w in weights_arg]
 
 
 def _clip_to_tensor(
@@ -90,23 +104,78 @@ def analyze_video_streaming(
         None,
     ]
     | None = None,
+    chunk_predictor: Callable[
+        [torch.nn.Module, list[np.ndarray], torch.Tensor, torch.Tensor, torch.device],
+        float,
+    ]
+    | None = None,
+    ensemble: list[tuple[torch.nn.Module, dict[str, Any], float]] | None = None,
 ) -> tuple[int | None, list[ChunkDecision]]:
-    """Elabora un video frame-by-frame in streaming (RAM e VRAM costanti)."""
+    """Elabora un video frame-by-frame in streaming (singolo modello o ensemble, RAM/VRAM costanti)."""
     postprocessor.reset()
     if detector is not None:
         detector.reset()
 
-    cfg = (meta or {}).get("config", {})
+    if ensemble:
+        primary_meta = ensemble[0][1] or {}
+    else:
+        primary_meta = meta or {}
+
+    cfg = primary_meta.get("config", {})
     clip_len = int(cfg.get("clip_len", config.CLIP_LEN))
     target_fps = float(cfg.get("target_fps", config.TARGET_FPS))
-    img_size = int(cfg.get("img_size", (meta or {}).get("img_size", config.IMG_SIZE)))
     eff_stride_sec = float(stride_sec if stride_sec is not None else cfg.get("stride_sec", config.STRIDE_SEC))
     stride_steps = max(1, int(round(eff_stride_sec * target_fps)))
 
-    mean = (meta or {}).get("mean", cfg.get("mean", config.MEAN))
-    std = (meta or {}).get("std", cfg.get("std", config.STD))
-    mean_t = torch.tensor(mean, dtype=torch.float32).view(3, 1, 1, 1)
-    std_t = torch.tensor(std, dtype=torch.float32).view(3, 1, 1, 1)
+    # Prepara lista di specifiche (modello, img_size, mean_t, std_t, peso_voto)
+    specs: list[tuple[torch.nn.Module, int, torch.Tensor, torch.Tensor, float]] = []
+    if ensemble:
+        total_w = sum(max(0.0, float(w)) for _, _, w in ensemble) or 1.0
+        for m, m_meta, w in ensemble:
+            m_cfg = (m_meta or {}).get("config", {})
+            sz = int(m_cfg.get("img_size", (m_meta or {}).get("img_size", config.IMG_SIZE)))
+            m_mean = (m_meta or {}).get("mean", m_cfg.get("mean", config.MEAN))
+            m_std = (m_meta or {}).get("std", m_cfg.get("std", config.STD))
+            specs.append(
+                (
+                    m,
+                    sz,
+                    torch.tensor(m_mean, dtype=torch.float32).view(3, 1, 1, 1),
+                    torch.tensor(m_std, dtype=torch.float32).view(3, 1, 1, 1),
+                    float(w) / total_w,
+                )
+            )
+    elif model is not None:
+        sz = int(cfg.get("img_size", primary_meta.get("img_size", config.IMG_SIZE)))
+        mean = primary_meta.get("mean", cfg.get("mean", config.MEAN))
+        std = primary_meta.get("std", cfg.get("std", config.STD))
+        specs.append(
+            (
+                model,
+                sz,
+                torch.tensor(mean, dtype=torch.float32).view(3, 1, 1, 1),
+                torch.tensor(std, dtype=torch.float32).view(3, 1, 1, 1),
+                1.0,
+            )
+        )
+
+    unique_sizes = sorted({sz for _, sz, _, _, _ in specs}) or [config.IMG_SIZE]
+    frame_buffers: dict[int, deque[np.ndarray]] = {
+        sz: deque(maxlen=clip_len) for sz in unique_sizes
+    }
+    time_buffer: deque[float] = deque(maxlen=clip_len)
+    decisions: list[ChunkDecision] = []
+
+    def _score_buffers(pad_short: bool = False) -> float:
+        pred_fn = chunk_predictor or _predict_chunk_prob
+        prob_sum = 0.0
+        for m, sz, m_mean_t, m_std_t, weight in specs:
+            frames = list(frame_buffers[sz])
+            if pad_short:
+                while len(frames) < clip_len:
+                    frames.append(frames[-1])
+            prob_sum += weight * pred_fn(m, frames, m_mean_t, m_std_t, device)
+        return float(prob_sum)
 
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
@@ -115,10 +184,6 @@ def analyze_video_streaming(
     fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
     if fps <= 1e-3 or math.isnan(fps):
         fps = 30.0
-
-    frame_buffer: deque[np.ndarray] = deque(maxlen=clip_len)
-    time_buffer: deque[float] = deque(maxlen=clip_len)
-    decisions: list[ChunkDecision] = []
 
     next_sample_t = 0.0
     samples_since_eval = 0
@@ -169,19 +234,18 @@ def analyze_video_streaming(
                         chunk_has_actor = True
 
                 rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-                rgb_resized = cv2.resize(rgb, (img_size, img_size), interpolation=cv2.INTER_AREA)
-                frame_buffer.append(rgb_resized)
+                for sz in unique_sizes:
+                    rgb_resized = cv2.resize(rgb, (sz, sz), interpolation=cv2.INTER_AREA)
+                    frame_buffers[sz].append(rgb_resized)
                 time_buffer.append(timestamp_sec)
                 samples_since_eval += 1
                 next_sample_t += 1.0 / target_fps
 
-                if len(frame_buffer) == clip_len and samples_since_eval >= stride_steps:
+                if len(time_buffer) == clip_len and samples_since_eval >= stride_steps:
                     t_start = time_buffer[0]
                     t_end = max(t_start + clip_len / target_fps, timestamp_sec)
-                    if model is not None:
-                        prob = _predict_chunk_prob(
-                            model, list(frame_buffer), mean_t, std_t, device
-                        )
+                    if specs:
+                        prob = _score_buffers(pad_short=False)
                         actor_flag = chunk_has_actor if detector is not None else None
                         decision = postprocessor.update(
                             prob, t_start=t_start, t_end=t_end, actor_present=actor_flag
@@ -206,14 +270,11 @@ def analyze_video_streaming(
         cap.release()
 
     # Fallback a fine video: per video corti (< CLIP_SEC) o coda finale se non ha ancora scattato
-    if model is not None and postprocessor.onset is None and len(frame_buffer) > 0:
+    if specs and postprocessor.onset is None and len(time_buffer) > 0:
         if len(decisions) == 0 or samples_since_eval >= max(1, clip_len // 3):
-            padded = list(frame_buffer)
-            while len(padded) < clip_len:
-                padded.append(padded[-1])
             t_start = time_buffer[0]
             t_end = last_timestamp
-            prob = _predict_chunk_prob(model, padded, mean_t, std_t, device)
+            prob = _score_buffers(pad_short=True)
             actor_flag = chunk_has_actor if detector is not None else None
             decision = postprocessor.update(
                 prob, t_start=t_start, t_end=t_end, actor_present=actor_flag
@@ -238,7 +299,20 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Test/Inferenza streaming MIVIA-IWDD-500")
     parser.add_argument("--videos", type=str, default="FOO_TEST/foo_videos", help="Cartella video")
     parser.add_argument("--results", type=str, default="FOO_TEST/foo_results", help="Cartella output .txt")
-    parser.add_argument("--weights", type=str, default=None, help="Checkpoint action (.pt)")
+    parser.add_argument(
+        "--weights",
+        type=str,
+        nargs="+",
+        default=None,
+        help="Uno o piu' checkpoint action (.pt); con piu' file attiva l'ensemble",
+    )
+    parser.add_argument(
+        "--ensemble-weights",
+        type=float,
+        nargs="+",
+        default=None,
+        help="Pesi di voto per l'ensemble (stessa lunghezza di --weights, default uguali)",
+    )
     parser.add_argument("--threshold", type=float, default=config.THRESHOLD)
     parser.add_argument("--persistence", type=int, default=config.PERSISTENCE_K)
     parser.add_argument("--smooth-prev", action="store_true", default=config.SMOOTH_PREV)
@@ -258,8 +332,23 @@ def main() -> None:
     results_dir.mkdir(parents=True, exist_ok=True)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    weights_path = resolve_action_weights(args.weights)
-    model, meta = load_checkpoint(weights_path, device=device)
+    weights_paths = resolve_action_weights_list(args.weights)
+    if args.ensemble_weights is not None:
+        if len(args.ensemble_weights) != len(weights_paths):
+            raise ValueError(
+                f"--ensemble-weights ({len(args.ensemble_weights)}) deve avere la stessa lunghezza di --weights ({len(weights_paths)})."
+            )
+        ens_weights = [float(w) for w in args.ensemble_weights]
+    else:
+        ens_weights = [1.0] * len(weights_paths)
+
+    loaded_ensemble: list[tuple[torch.nn.Module, dict[str, Any], float]] = []
+    for wp, ew in zip(weights_paths, ens_weights):
+        m, m_meta = load_checkpoint(wp, device=device)
+        loaded_ensemble.append((m, m_meta, ew))
+
+    model, meta = loaded_ensemble[0][0], loaded_ensemble[0][1]
+    ensemble_arg = loaded_ensemble if len(loaded_ensemble) > 1 else None
 
     detector = None
     if args.use_yolo:
@@ -294,6 +383,7 @@ def main() -> None:
             yolo_every_frame=False,
             stride_sec=args.stride_sec,
             verbose=args.verbose,
+            ensemble=ensemble_arg,
         )
         out_txt = results_dir / f"{video_path.stem}.txt"
         with out_txt.open("w", encoding="utf-8") as f:

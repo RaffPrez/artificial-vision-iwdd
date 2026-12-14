@@ -13,13 +13,101 @@ import json
 from pathlib import Path
 
 import cv2
+import numpy as np
 import torch
 
 import config
 from src.detector_tracker import AbandonedObjectDetector, ActorDetectorTracker, TrackedObject, draw_hud
 from src.model import load_checkpoint
 from src.postprocess import ChunkDecision, OnlineDumpingPostprocessor
-from test import analyze_video_streaming
+from test import _clip_to_tensor, analyze_video_streaming
+
+
+class VideoGradCAM:
+    """Grad-CAM 3D sull'ultimo blocco convoluzionale per vedere DOVE guarda la rete."""
+
+    def __init__(self, model: torch.nn.Module, model_name: str) -> None:
+        self.model = model
+        self._acts: torch.Tensor | None = None
+        self._grads: torch.Tensor | None = None
+        self.last_cam: np.ndarray | None = None
+
+        if hasattr(model, "layer4"):
+            target = model.layer4
+        elif hasattr(model, "features"):
+            target = model.features[-1]
+        else:
+            raise ValueError(f"Grad-CAM 3D non supportato per l'architettura '{model_name}'.")
+
+        self._h_fwd = target.register_forward_hook(self._save_acts)
+        self._h_bwd = target.register_full_backward_hook(self._save_grads)
+
+    def _save_acts(self, _mod, _inp, out) -> None:
+        self._acts = out.detach()
+
+    def _save_grads(self, _mod, _grad_in, grad_out) -> None:
+        self._grads = grad_out[0].detach()
+
+    def close(self) -> None:
+        self._h_fwd.remove()
+        self._h_bwd.remove()
+
+    def __call__(
+        self,
+        model: torch.nn.Module,
+        frames_rgb: list[np.ndarray],
+        mean_t: torch.Tensor,
+        std_t: torch.Tensor,
+        device: torch.device,
+    ) -> float:
+        x = _clip_to_tensor(frames_rgb, mean_t, std_t, device)
+        with torch.enable_grad():
+            model.zero_grad(set_to_none=True)
+            logit = model(x)
+            score = logit.reshape(-1)[0]
+            score.backward()
+            prob = float(torch.sigmoid(score.detach()).item())
+
+        if self._acts is not None and self._grads is not None:
+            weights = self._grads.mean(dim=(2, 3, 4), keepdim=True)
+            cam_3d = torch.relu((weights * self._acts).sum(dim=1))  # (1, T', H', W')
+            cam_2d = cam_3d[0].max(dim=0).values.cpu().numpy()
+            max_v = float(cam_2d.max())
+            if max_v > 1e-6:
+                cam_2d = cam_2d / max_v
+            self.last_cam = cam_2d.astype(np.float32)
+        return prob
+
+
+def overlay_gradcam(
+    frame_bgr: np.ndarray,
+    cam_2d: np.ndarray | None,
+    prob: float | None,
+    threshold: float,
+) -> np.ndarray:
+    """Sovrappone la heatmap Grad-CAM (solo quando la probabilita' sale) + box del picco."""
+    if cam_2d is None or prob is None or prob < 0.30:
+        return frame_bgr
+
+    h, w = frame_bgr.shape[:2]
+    cam_up = cv2.resize(cam_2d, (w, h), interpolation=cv2.INTER_CUBIC)
+    cam_up = np.clip(cam_up, 0.0, 1.0)
+
+    heat = cv2.applyColorMap(np.uint8(255 * cam_up), cv2.COLORMAP_JET)
+    # Trasparenza proporzionale all'attivazione e alla confidenza: lo sfondo freddo resta nitido
+    strength = min(0.55, 0.25 + 0.35 * prob)
+    alpha = (cam_up[..., None] ** 1.5) * strength
+    out = np.uint8(np.clip(frame_bgr.astype(np.float32) * (1.0 - alpha) + heat.astype(np.float32) * alpha, 0, 255))
+
+    if prob >= threshold:
+        mask = (cam_up >= 0.60).astype(np.uint8)
+        ys, xs = np.where(mask > 0)
+        if len(xs) > 0:
+            x1, y1, x2, y2 = int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())
+            cv2.rectangle(out, (x1, y1), (x2, y2), (0, 220, 255), 3)
+            tag = f"ATTENZIONE RETE ({prob:.2f})"
+            cv2.putText(out, tag, (x1, max(24, y1 - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 220, 255), 2, cv2.LINE_AA)
+    return out
 
 
 class _CompatVideoWriter:
@@ -99,6 +187,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--persistence", type=int, default=config.PERSISTENCE_K)
     parser.add_argument("--gate", action="store_true", help="Applica gating YOLO sullo score dell'action model")
     parser.add_argument("--no-waste-blob", action="store_true", help="Disabilita box nuovi oggetti sullo sfondo (CCL)")
+    parser.add_argument("--gradcam", action="store_true", help="Mostra heatmap Grad-CAM 3D (dove guarda la rete)")
     parser.add_argument("--out-dir", type=Path, default=Path("results_debug"))
     parser.add_argument("--show", action="store_true", help="Mostra finestra video live durante l'analisi")
     return parser.parse_args()
@@ -149,6 +238,7 @@ def main() -> None:
     out_video = args.out_dir / f"{args.video.stem}_annotated.mp4"
     writer = _CompatVideoWriter(out_video, fps=fps, width=w, height=h)
     waste_detector = None if args.no_waste_blob else AbandonedObjectDetector()
+    gradcam = VideoGradCAM(model, str((meta or {}).get("model_name", ""))) if (args.gradcam and model is not None) else None
     label_counts: Counter[str] = Counter()
 
     def _on_frame(
@@ -168,9 +258,14 @@ def main() -> None:
             if last_decision is not None
             else None
         )
+        base_frame = (
+            overlay_gradcam(frame_bgr, gradcam.last_cam, last_prob, args.threshold)
+            if gradcam is not None
+            else frame_bgr
+        )
         chunk_range = (last_decision.t_start, last_decision.t_end) if last_decision is not None else None
         annotated = draw_hud(
-            frame_bgr=frame_bgr,
+            frame_bgr=base_frame,
             timestamp_sec=t_sec,
             tracks=all_tracks,
             last_prob=last_prob,
@@ -196,11 +291,14 @@ def main() -> None:
             yolo_every_frame=True,
             verbose=True,
             frame_callback=_on_frame,
+            chunk_predictor=gradcam,
         )
     except KeyboardInterrupt:
         onset = postprocessor.onset
         decisions = []
     finally:
+        if gradcam is not None:
+            gradcam.close()
         writer.release()
         if args.show:
             cv2.destroyAllWindows()
