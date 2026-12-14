@@ -263,16 +263,19 @@ def _sample_t_start(sample: ClipSample, deterministic: bool, rng: random.Random)
     clip_sec = config.CLIP_SEC
 
     if sample.kind == "pos":
-        low = rec.onset + config.POS_MIN_AFTER_G
-        high = min(rec.onset + clip_sec, max(rec.duration, low))
-        t_end = 0.5 * (low + high) if deterministic else rng.uniform(low, high)
-        return max(0.0, t_end - clip_sec)
+        # Clip centrata sull'azione da g in poi (al max POS_START_BEFORE_G prima di g)
+        low_start = max(0.0, rec.onset - config.POS_START_BEFORE_G)
+        high_start = min(rec.onset + config.POS_START_AFTER_G, max(low_start, rec.duration - 1.0))
+        if deterministic:
+            return max(low_start, min(rec.onset, high_start))
+        return rng.uniform(low_start, high_start)
 
     if sample.kind == "hard_neg":
-        low = clip_sec
-        high = max(low, rec.onset - config.NEG_END_BEFORE)
-        t_end = low if deterministic else rng.uniform(low, high)
-        return max(0.0, t_end - clip_sec)
+        max_end = rec.onset - config.NEG_END_BEFORE
+        max_start = max(0.0, max_end - clip_sec)
+        if deterministic:
+            return 0.5 * max_start
+        return rng.uniform(0.0, max_start)
 
     # Video normal
     max_start = max(0.0, rec.duration - clip_sec)
@@ -282,14 +285,22 @@ def _sample_t_start(sample: ClipSample, deterministic: bool, rng: random.Random)
 def _build_clip_samples(
     records: Sequence[VideoRecord],
     include_hard_negatives: bool = True,
+    is_train: bool = True,
 ) -> list[ClipSample]:
     """Costruisce l'elenco di clip positive, negative e hard negative dai JSON."""
     samples: list[ClipSample] = []
+    max_hn = getattr(config, "MAX_HARD_NEG_PER_POS", 2)
     for rec in records:
         if rec.is_positive:
             samples.append(ClipSample(record=rec, label=1.0, kind="pos"))
-            if include_hard_negatives and (rec.onset - config.NEG_END_BEFORE) >= config.CLIP_SEC:
-                samples.append(ClipSample(record=rec, label=0.0, kind="hard_neg"))
+            pre_len = rec.onset - config.NEG_END_BEFORE
+            if include_hard_negatives and pre_len >= config.CLIP_SEC:
+                if is_train and pre_len >= 2.5 * config.CLIP_SEC and max_hn >= 2:
+                    # 2 finestre pre-g sui video positivi lunghi (es. g >= 8.5s)
+                    samples.append(ClipSample(record=rec, label=0.0, kind="hard_neg"))
+                    samples.append(ClipSample(record=rec, label=0.0, kind="hard_neg"))
+                else:
+                    samples.append(ClipSample(record=rec, label=0.0, kind="hard_neg"))
         else:
             samples.append(ClipSample(record=rec, label=0.0, kind="normal"))
     return samples
@@ -311,7 +322,7 @@ class IWDDClipDataset(Dataset):
         cache_dir: Path | None = None,
         seed: int = config.SEED,
     ) -> None:
-        self.samples = _build_clip_samples(records, include_hard_negatives=True)
+        self.samples = _build_clip_samples(records, include_hard_negatives=True, is_train=is_train)
         self.img_size = int(img_size)
         self.clip_len = int(clip_len)
         self.target_fps = float(target_fps)

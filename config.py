@@ -33,14 +33,14 @@ STD = (0.22803, 0.22145, 0.216989)
 # --------------------------------------------------------------------------- #
 # Etichettatura delle clip di training (tempi in secondi, g = onset dal JSON)
 # g = "first frame at which the dumping action becomes visible" (PDF progetto)
-# Un chunk copre [t_end - CLIP_SEC, t_end] ed e' identificato dalla sua FINE t_end.
-# In training la griglia dei chunk parte da un offset casuale, perche' a test
-# g puo' cadere ovunque rispetto ai bordi dei chunk.
+# v2: clip positive centrate attorno all'azione da g in poi (evita 70% pre-g
+#     che faceva scattare presto i modelli su chi cammina con la busta).
 # --------------------------------------------------------------------------- #
-POS_MIN_AFTER_G = 1.0    # [DA VERIFICARE] positivo se t_end in [g+1, g+CLIP_SEC]:
-                         # il chunk inizia prima di g e contiene almeno [g, g+1]
-NEG_END_BEFORE = 0.0     # negativo (hard negative) se t_end <= g
-# (g, g+1) e t_end > g+CLIP_SEC  -> zona IGNORATA (gesto visto a meta' o non piu' visibile)
+POS_START_BEFORE_G = 0.6 # massimo anticipo rispetto a g (almeno ~80% clip da g in poi)
+POS_START_AFTER_G = 1.0  # massimo ritardo inizio clip rispetto a g
+POS_MIN_AFTER_G = CLIP_SEC - POS_START_BEFORE_G
+NEG_END_BEFORE = 0.5     # negativo (hard negative) se t_end <= g - 0.5 (margine di sicurezza)
+MAX_HARD_NEG_PER_POS = 2 # fino a 2 hard negative pre-g nei video positivi lunghi (g >= 8.5s)
 # video normal: tutti i chunk negativi
 
 # --------------------------------------------------------------------------- #

@@ -90,6 +90,11 @@ def analyze_video_streaming(
         None,
     ]
     | None = None,
+    chunk_predictor: Callable[
+        [torch.nn.Module, list[np.ndarray], torch.Tensor, torch.Tensor, torch.device],
+        float,
+    ]
+    | None = None,
 ) -> tuple[int | None, list[ChunkDecision]]:
     """Elabora un video frame-by-frame in streaming (RAM e VRAM costanti)."""
     postprocessor.reset()
@@ -179,9 +184,8 @@ def analyze_video_streaming(
                     t_start = time_buffer[0]
                     t_end = max(t_start + clip_len / target_fps, timestamp_sec)
                     if model is not None:
-                        prob = _predict_chunk_prob(
-                            model, list(frame_buffer), mean_t, std_t, device
-                        )
+                        pred_fn = chunk_predictor or _predict_chunk_prob
+                        prob = pred_fn(model, list(frame_buffer), mean_t, std_t, device)
                         actor_flag = chunk_has_actor if detector is not None else None
                         decision = postprocessor.update(
                             prob, t_start=t_start, t_end=t_end, actor_present=actor_flag
@@ -213,7 +217,8 @@ def analyze_video_streaming(
                 padded.append(padded[-1])
             t_start = time_buffer[0]
             t_end = last_timestamp
-            prob = _predict_chunk_prob(model, padded, mean_t, std_t, device)
+            pred_fn = chunk_predictor or _predict_chunk_prob
+            prob = pred_fn(model, padded, mean_t, std_t, device)
             actor_flag = chunk_has_actor if detector is not None else None
             decision = postprocessor.update(
                 prob, t_start=t_start, t_end=t_end, actor_present=actor_flag
