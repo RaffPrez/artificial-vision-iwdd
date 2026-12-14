@@ -87,8 +87,8 @@ def overlay_gradcam(
     prob: float | None,
     threshold: float,
 ) -> np.ndarray:
-    """Sovrappone la heatmap Grad-CAM (solo quando la probabilita' sale) + box del picco."""
-    if cam_2d is None or prob is None or prob < 0.30:
+    """Sovrappone la heatmap Grad-CAM (solo quando supera la soglia di allarme) + box del picco."""
+    if cam_2d is None or prob is None or prob < threshold:
         return frame_bgr
 
     h, w = frame_bgr.shape[:2]
