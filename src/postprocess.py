@@ -34,7 +34,8 @@ def compute_onset_seconds(
     rule: str = config.ONSET_RULE,
 ) -> int:
     """Calcola il timestamp intero (in secondi) del chunk rilevato."""
-    if rule == "floor_end_of_detecting_chunk":
+    if rule in ("floor_end_of_detecting_chunk", "floor_end_of_first_chunk_in_streak"):
+        # per la seconda regola il chiamante passa gia' il PRIMO chunk della serie
         return max(0, int(math.floor(t_end)))
     if rule == "round_end":
         return max(0, int(round(t_end)))
@@ -66,6 +67,7 @@ class OnlineDumpingPostprocessor:
         self.chunk_idx = 0
         self.prev_prob: float | None = None
         self.consecutive_hits = 0
+        self.streak_first: tuple[float, float] | None = None  # (t_start, t_end) del 1o chunk della serie
         self.onset: int | None = None
 
     def update(
@@ -88,12 +90,21 @@ class OnlineDumpingPostprocessor:
 
         if smoothed >= self.threshold:
             self.consecutive_hits += 1
+            if self.consecutive_hits == 1:
+                self.streak_first = (float(t_start), float(t_end))
         else:
             self.consecutive_hits = 0
+            self.streak_first = None
 
         triggered_here = False
         if self.onset is None and self.consecutive_hits >= self.persistence_k:
-            self.onset = compute_onset_seconds(t_start, t_end, rule=self.onset_rule)
+            # Chunk sovrapposti (indicazione prof): l'allarme e' CONFERMATO dal k-esimo
+            # chunk, ma l'onset e' la fine del PRIMO chunk della serie consecutiva.
+            if self.onset_rule == "floor_end_of_first_chunk_in_streak" and self.streak_first:
+                o_start, o_end = self.streak_first
+            else:
+                o_start, o_end = t_start, t_end
+            self.onset = compute_onset_seconds(o_start, o_end, rule=self.onset_rule)
             triggered_here = True
 
         decision = ChunkDecision(

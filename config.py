@@ -55,6 +55,11 @@ SMOOTH_PREV = False      # [DA TARARE] True = media prob. con il chunk precedent
 # Onset scritto nel .txt (regola del prof): ultimo secondo del chunk in cui
 # viene rilevata l'azione -> onset = floor(t_end di quel chunk)
 ONSET_RULE = "floor_end_of_detecting_chunk"
+# Chunk SOVRAPPOSTI (FabioBranch, ok del prof): con stride < CLIP_SEC e PERSISTENCE_K >= 2
+# si usa "floor_end_of_first_chunk_in_streak": l'allarme e' confermato dal k-esimo chunk
+# consecutivo ma nel .txt va la fine del PRIMO chunk della serie (nessun ritardo extra
+# sull'onset). Con k=1 le due regole coincidono. Regola pratica: (k-1)*stride ~ 1-2 s.
+OVERLAP_STRIDES = (3.2, 1.6, 1.0, 0.6, 0.4)   # [ESPERIMENTO] multipli di 1/TARGET_FPS
 
 # --------------------------------------------------------------------------- #
 # Validazione interna
