@@ -4,9 +4,15 @@ Estrae gli score chunk-per-chunk una sola volta per modello sia sull'holdout int
 di dataset/train/ (80 video) sia su dataset/val/ (100 video), sceglie i pesi/soglia
 SOLO sull'holdout (zero overfitting su val/) e stampa il confronto completo con VRAM.
 
+Supporta:
+  - 1 modello singolo (es. weights/dual_fusion_v2.pt): scelta soglia su holdout
+  - 2 modelli: griglia pesi {(0.5, 0.5), (0.6, 0.4), (0.4, 0.6)} x soglie {0.45, 0.50, 0.55}
+  - 3 modelli: griglia prudente di 28 triplette (pesi 10%..60% + 1/3) x soglie {0.45, 0.50, 0.55}
+  - N >= 4 modelli: pesi uguali x soglie {0.45, 0.50, 0.55}
+
 Uso:
     python eval_ensemble.py \
-      --weights weights/s3d_v2.pt weights/r2plus1d_v2.pt \
+      --weights weights/s3d_v2.pt weights/r2plus1d_v2.pt weights/mvit_v2.pt \
       --videos /content/val_local/videos \
       --labels /content/val_local/labels
 """
@@ -91,7 +97,27 @@ def _generate_weight_grid(n_models: int) -> list[tuple[float, ...]]:
                 if 1 <= c <= 6:
                     grid.append((a / 10.0, b / 10.0, c / 10.0))
         return grid
-    raise ValueError(f"eval_ensemble.py supporta 2 o 3 modelli, ricevuti {n_models}.")
+    return [tuple(1.0 / n_models for _ in range(n_models))]
+
+
+def _selection_key(
+    weights: Sequence[float],
+    threshold: float,
+    metrics: dict[str, Any],
+) -> tuple[float, float, float, float]:
+    """Ordina i candidati su holdout: F1, poi minor delay, soglia vicina a 0.50, pesi bilanciati."""
+    n = max(1, len(weights))
+    tot = sum(float(w) for w in weights) or 1.0
+    norm_w = [float(w) / tot for w in weights]
+    imbalance = sum((w - 1.0 / n) ** 2 for w in norm_w)
+    delay = metrics.get("delay_abs_mean")
+    delay_val = float(delay) if delay is not None else 99.0
+    return (
+        float(metrics["f1"]),
+        -delay_val,
+        -abs(float(threshold) - 0.50),
+        -imbalance,
+    )
 
 
 def _fmt_weights(weights: Sequence[float]) -> str:
@@ -156,29 +182,103 @@ def _fmt_row(name: str, m: dict[str, Any]) -> str:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Valutazione Holdout-first di singoli modelli ed Ensemble")
+    parser = argparse.ArgumentParser(
+        description="Valutazione Holdout-first di singoli modelli (es. fusion) ed Ensemble"
+    )
     parser.add_argument(
         "--weights",
         type=Path,
         nargs="+",
         required=True,
-        help="Due o tre checkpoint action (.pt), es: weights/s3d_v2.pt weights/r2plus1d_v2.pt weights/mvit_v2.pt",
+        help="Uno o piu' checkpoint action (.pt), es: weights/dual_fusion_v2.pt oppure weights/s3d_v2.pt weights/r2plus1d_v2.pt weights/mvit_v2.pt",
     )
     parser.add_argument("--videos", type=Path, default=config.VAL_DIR / "videos")
     parser.add_argument("--labels", type=Path, default=config.VAL_DIR / "labels")
     parser.add_argument("--train-dir", type=Path, default=config.TRAIN_DIR)
-    parser.add_argument("--stride-sec", type=float, default=None, help="Stride temporale (default 3.2s; prova 1.6s per overlap 50%)")
+    parser.add_argument(
+        "--stride-sec",
+        type=float,
+        default=None,
+        help="Stride temporale (default 3.2s; prova 1.6s per overlap 50%)",
+    )
     parser.add_argument("--out-dir", type=Path, default=Path("results_ensemble_v2"))
     return parser.parse_args()
 
 
+def _main_single(args: argparse.Namespace, device: torch.device) -> None:
+    """Valutazione Holdout-first per singolo modello (es. dual_s3d_r2p1d)."""
+    wp = args.weights[0]
+    name = wp.stem
+    print(f"Device: {device} | Modello singolo: {wp}")
+
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+
+    model, meta = load_checkpoint(wp, device=device)
+
+    all_train_recs = load_video_records(args.train_dir)
+    _, holdout_recs = split_records_stratified(
+        all_train_recs, holdout_frac=config.HOLDOUT_FRAC, seed=config.SEED
+    )
+    holdout_paths = [r.video_path for r in holdout_recs]
+    holdout_gt_all = ev.load_ground_truth(str(args.train_dir / "labels"))
+    holdout_gt = {r.stem: holdout_gt_all[r.stem] for r in holdout_recs}
+
+    print(f"\n[1/2] Estrazione su HOLDOUT ({len(holdout_paths)} video di train/)...")
+    hold_chunks = _extract_model_chunks(holdout_paths, model, meta, device, stride_sec=args.stride_sec)
+    peak_gib = torch.cuda.max_memory_allocated(device) / (1024 ** 3) if device.type == "cuda" else None
+
+    print("\n--- RISULTATI SU HOLDOUT (80 video — qui si sceglie la soglia!) ---")
+    candidates: list[tuple[float, dict[str, Any]]] = []
+    for thr in (0.45, 0.50, 0.55):
+        m_h = _score_chunks(hold_chunks, holdout_gt, thr, gpu_gib=peak_gib)
+        print(_fmt_row(f"{name} (thr={thr:.2f})", m_h))
+        candidates.append((thr, m_h))
+
+    best_thr, best_hold_m = max(
+        candidates,
+        key=lambda item: _selection_key((1.0,), item[0], item[1]),
+    )
+    print(f"\n=> Miglior soglia su HOLDOUT: thr={best_thr:.2f} | Holdout F1={best_hold_m['f1']:.4f}")
+
+    val_paths = sorted(p for p in args.videos.iterdir() if p.is_file() and p.suffix.lower() == ".mp4")
+    val_gt = ev.load_ground_truth(str(args.labels))
+
+    print(f"\n[2/2] Verifica pulita su VAL ({len(val_paths)} video)...")
+    val_chunks = _extract_model_chunks(val_paths, model, meta, device, stride_sec=args.stride_sec)
+    peak_gib = torch.cuda.max_memory_allocated(device) / (1024 ** 3) if device.type == "cuda" else None
+
+    m_v50 = _score_chunks(val_chunks, val_gt, 0.50, gpu_gib=peak_gib)
+    m_vbest = _score_chunks(val_chunks, val_gt, best_thr, gpu_gib=peak_gib, write_dir=args.out_dir)
+
+    print("\n--- VERIFICA PULITA SU VAL (100 video) ---")
+    print(_fmt_row(f"{name} (thr=0.50)", m_v50))
+    if best_thr != 0.50:
+        print(_fmt_row(f"{name} (holdout-best @{best_thr:.2f})", m_vbest))
+
+    summary = {
+        "weights": [str(wp)],
+        "holdout_best_cfg": {"threshold": best_thr},
+        "peak_gpu_gib": peak_gib,
+        "holdout": {"best": best_hold_m},
+        "val": {"thr_050": m_v50, "holdout_best": m_vbest},
+    }
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    (args.out_dir / "ensemble_report.json").write_text(
+        json.dumps(summary, indent=2), encoding="utf-8"
+    )
+    print(f"\nPredizioni e report salvati in: {args.out_dir}")
+
+
 def main() -> None:
     args = parse_args()
-    n_models = len(args.weights)
-    if n_models not in (2, 3):
-        raise ValueError(f"Specifica 2 o 3 checkpoint in --weights (ricevuti {n_models}).")
-
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    n_models = len(args.weights)
+    if n_models == 1:
+        _main_single(args, device)
+        return
+
     weight_paths: list[Path] = list(args.weights)
     names = [wp.stem for wp in weight_paths]
     print(f"Device: {device} | Modelli ({n_models}): " + ", ".join(str(wp) for wp in weight_paths))
@@ -221,11 +321,11 @@ def main() -> None:
 
     candidates_sorted = sorted(
         candidates,
-        key=lambda item: (item[1]["f1"], -(item[1]["delay_abs_mean"] or 99.0)),
+        key=lambda item: _selection_key(item[0][0], item[0][1], item[1]),
         reverse=True,
     )
-    show_n = len(candidates_sorted) if n_models == 2 else min(12, len(candidates_sorted))
-    if n_models == 3:
+    show_n = len(candidates_sorted) if len(candidates_sorted) <= 12 else 12
+    if len(candidates_sorted) > show_n:
         print(f"\n  (Top {show_n} combinazioni su {len(candidates_sorted)} testate sull'holdout):")
     for (w_tuple, thr), m_ens in candidates_sorted[:show_n]:
         label = f"ENS {_fmt_weights(w_tuple)} thr={thr:.2f}"
@@ -290,11 +390,17 @@ def main() -> None:
     summary = {
         "weights": [str(wp) for wp in weight_paths],
         "holdout_best_cfg": {"ensemble_weights": list(best_w), "threshold": best_thr},
+        "holdout_best_050_cfg": {"ensemble_weights": list(best_w050), "threshold": 0.50},
         "peak_gpu_gib": peak_gib,
-        "holdout": {"singles": hold_singles, "ensemble_best": best_hold_m},
+        "holdout": {
+            "singles": hold_singles,
+            "ensemble_best": best_hold_m,
+            "ensemble_best_050": best_hold_m050,
+        },
         "val": {
             "singles": val_singles,
             "ensemble_equal_thr050": m_veq,
+            "ensemble_holdout_best_050": m_vbest050,
             "ensemble_holdout_best": m_vbest,
         },
     }

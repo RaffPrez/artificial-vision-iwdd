@@ -36,6 +36,8 @@ class VideoGradCAM:
             target = model.layer4
         elif hasattr(model, "features"):
             target = model.features[-1]
+        elif hasattr(model, "s3d") and hasattr(model.s3d, "features"):
+            target = model.s3d.features[-1]
         else:
             raise ValueError(f"Grad-CAM 3D non supportato per l'architettura '{model_name}'.")
 
