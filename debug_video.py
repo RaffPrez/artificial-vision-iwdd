@@ -20,7 +20,7 @@ import config
 from src.detector_tracker import AbandonedObjectDetector, ActorDetectorTracker, TrackedObject, draw_hud
 from src.model import load_checkpoint
 from src.postprocess import ChunkDecision, OnlineDumpingPostprocessor
-from test import _clip_to_tensor, analyze_video_streaming
+from test import _clip_to_tensor, _predict_chunk_prob, analyze_video_streaming
 
 
 class VideoGradCAM:
@@ -60,6 +60,8 @@ class VideoGradCAM:
         std_t: torch.Tensor,
         device: torch.device,
     ) -> float:
+        if model is not self.model:
+            return _predict_chunk_prob(model, frames_rgb, mean_t, std_t, device)
         x = _clip_to_tensor(frames_rgb, mean_t, std_t, device)
         with torch.enable_grad():
             model.zero_grad(set_to_none=True)
@@ -85,8 +87,8 @@ def overlay_gradcam(
     prob: float | None,
     threshold: float,
 ) -> np.ndarray:
-    """Sovrappone la heatmap Grad-CAM (solo quando la probabilita' sale) + box del picco."""
-    if cam_2d is None or prob is None or prob < 0.30:
+    """Sovrappone la heatmap Grad-CAM (solo quando supera la soglia di allarme) + box del picco."""
+    if cam_2d is None or prob is None or prob < threshold:
         return frame_bgr
 
     h, w = frame_bgr.shape[:2]
@@ -176,8 +178,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--weights",
         type=Path,
-        default=config.WEIGHTS_DIR / "r2plus1d_v1.pt",
-        help="Pesi action (.pt). Se assenti gira in anteprima solo YOLO+Tracking",
+        nargs="+",
+        default=[config.WEIGHTS_DIR / "r2plus1d_v1.pt"],
+        help="Uno o piu' checkpoint action (.pt). Con piu' file attiva l'ensemble",
+    )
+    parser.add_argument(
+        "--ensemble-weights",
+        type=float,
+        nargs="+",
+        default=None,
+        help="Pesi di voto per l'ensemble (es. 0.6 0.4)",
     )
     parser.add_argument("--yolo-weights", type=str, default=None, help="Pesi YOLO/YOLO-World")
     parser.add_argument("--yolo-world", action="store_true", help="Usa YOLO-World con classi rifiuti + attori")
@@ -202,9 +212,23 @@ def main() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     model, meta = None, None
-    if args.weights.is_file():
-        model, meta = load_checkpoint(args.weights, device=device)
-        print(f"Caricato action model: {args.weights} ({meta.get('model_name')}) su {device}")
+    ensemble_arg = None
+    existing_weights = [p for p in args.weights if p.is_file()]
+    if existing_weights:
+        if args.ensemble_weights is not None:
+            if len(args.ensemble_weights) != len(existing_weights):
+                raise ValueError("--ensemble-weights deve avere la stessa lunghezza di --weights.")
+            ens_w = [float(w) for w in args.ensemble_weights]
+        else:
+            ens_w = [1.0] * len(existing_weights)
+        loaded = []
+        for wp, ew in zip(existing_weights, ens_w):
+            m, m_meta = load_checkpoint(wp, device=device)
+            loaded.append((m, m_meta, ew))
+            print(f"Caricato action model: {wp} ({m_meta.get('model_name')}, peso={ew}) su {device}")
+        model, meta = loaded[0][0], loaded[0][1]
+        if len(loaded) > 1:
+            ensemble_arg = loaded
     else:
         print(
             f"[AVVISO] Checkpoint '{args.weights}' non ancora presente. "
@@ -292,6 +316,7 @@ def main() -> None:
             verbose=True,
             frame_callback=_on_frame,
             chunk_predictor=gradcam,
+            ensemble=ensemble_arg,
         )
     except KeyboardInterrupt:
         onset = postprocessor.onset
