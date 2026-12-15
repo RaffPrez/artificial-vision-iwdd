@@ -20,11 +20,13 @@ from torch.utils.data import DataLoader, TensorDataset
 
 import config
 from src.model import (
+    DualS3DR2Plus1DFusion,
     MODEL_REGISTRY,
     build_action_model,
     count_parameters,
     get_model_spec,
     get_optimizer_param_groups,
+    load_dual_fusion_backbones,
     save_checkpoint,
     set_trainable_stage,
 )
@@ -68,6 +70,7 @@ def _run_epoch(
     scaler: torch.amp.GradScaler | None = None,
     use_amp: bool = False,
     grad_clip: float = 1.0,
+    label_smoothing: float = 0.0,
 ) -> dict[str, float]:
     """Esegue un'epoca di training (se optimizer != None) o di validazione."""
     is_train = optimizer is not None
@@ -83,13 +86,17 @@ def _run_epoch(
         for clips, labels in loader:
             clips = clips.to(device, non_blocking=(device.type == "cuda"))
             targets = labels.float().view(-1, 1).to(device, non_blocking=(device.type == "cuda"))
+            if is_train and label_smoothing > 0.0:
+                loss_targets = targets * (1.0 - label_smoothing) + 0.5 * label_smoothing
+            else:
+                loss_targets = targets
 
             if is_train:
                 optimizer.zero_grad(set_to_none=True)
 
             with torch.amp.autocast(device_type=device.type, enabled=use_amp):
                 logits = model(clips)
-                loss = criterion(logits, targets)
+                loss = criterion(logits, loss_targets)
 
             if is_train:
                 assert optimizer is not None
@@ -128,6 +135,8 @@ def _run_stage(
     device: torch.device,
     use_amp: bool,
     patience: int,
+    label_smoothing: float = 0.0,
+    eval_init: bool = False,
     on_best: Callable[[dict[str, float]], None] | None = None,
 ) -> tuple[dict[str, torch.Tensor], dict[str, float]]:
     """Esegue piu' epoche per uno stadio salvando i pesi con miglior val_loss."""
@@ -137,10 +146,29 @@ def _run_stage(
     best_state = copy.deepcopy(model.state_dict())
     no_improve = 0
 
+    if eval_init:
+        init_m = _run_epoch(model, val_loader, criterion, device, use_amp=use_amp)
+        best_val_loss = init_m["loss"]
+        best_metrics = dict(init_m)
+        print(
+            f"[{stage_label} 00/{epochs:02d}] (init) "
+            f"val_loss={init_m['loss']:.4f} f1={init_m['f1']:.3f} "
+            f"P={init_m['precision']:.3f} R={init_m['recall']:.3f}"
+        )
+        if on_best is not None:
+            on_best(best_metrics)
+
     for epoch in range(1, epochs + 1):
         t0 = time.perf_counter()
         train_m = _run_epoch(
-            model, train_loader, criterion, device, optimizer=optimizer, scaler=scaler, use_amp=use_amp
+            model,
+            train_loader,
+            criterion,
+            device,
+            optimizer=optimizer,
+            scaler=scaler,
+            use_amp=use_amp,
+            label_smoothing=label_smoothing,
         )
         val_m = _run_epoch(model, val_loader, criterion, device, use_amp=use_amp)
         if scheduler is not None:
@@ -243,7 +271,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ft-head-lr", type=float, default=3e-4, help="LR testa Stadio B")
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--dropout", type=float, default=0.3)
-    parser.add_argument("--patience", type=int, default=5, help="Early stopping Stadio B (0=off)")
+    parser.add_argument("--label-smoothing", type=float, default=0.0, help="Label smoothing binario in training (es. 0.05 anti-overfit OOD)")
+    parser.add_argument("--s3d-weights", type=Path, default=config.WEIGHTS_DIR / "s3d_v2.pt", help="Checkpoint s3d v2 per dual_s3d_r2p1d")
+    parser.add_argument("--r2p1d-weights", type=Path, default=config.WEIGHTS_DIR / "r2plus1d_v2.pt", help="Checkpoint r2plus1d v2 per dual_s3d_r2p1d")
+    parser.add_argument("--fusion-dim", type=int, default=128, help="Dimensione latente della testa di fusione (dual_s3d_r2p1d)")
+    parser.add_argument("--branch-dropout", type=float, default=0.2, help="Probabilita' Branch Dropout in training (dual_s3d_r2p1d)")
+    parser.add_argument("--init-s3d-weight", type=float, default=0.6, help="Peso iniziale del gate residuo su S3D (dual_s3d_r2p1d)")
+    parser.add_argument("--patience", type=int, default=5, help="Early stopping (0=off)")
     parser.add_argument("--num-workers", type=int, default=2)
     parser.add_argument("--seed", type=int, default=config.SEED)
     parser.add_argument("--use-cache", action="store_true", help="Usa cache frame su disco (Colab)")
@@ -270,12 +304,20 @@ def main() -> None:
         args, img_size=img_size, mean=spec.mean, std=spec.std
     )
 
+    is_dual_fusion = args.model == "dual_s3d_r2p1d"
     model = build_action_model(
         name=args.model,
-        pretrained=not args.no_pretrained,
+        pretrained=(not args.no_pretrained) and (not is_dual_fusion),
         num_classes=1,
         dropout=args.dropout,
+        fusion_dim=args.fusion_dim,
+        branch_dropout=args.branch_dropout,
+        init_s3d_weight=args.init_s3d_weight,
     ).to(device)
+    if is_dual_fusion and not args.dry_run and not args.no_pretrained:
+        assert isinstance(model, DualS3DR2Plus1DFusion)
+        print(f"Carico backbone v2 per fusione: S3D={args.s3d_weights} | R(2+1)D={args.r2p1d_weights}")
+        load_dual_fusion_backbones(model, args.s3d_weights, args.r2p1d_weights, device=device)
     criterion = nn.BCEWithLogitsLoss()
 
     cfg_snapshot: dict[str, Any] = {
@@ -302,13 +344,19 @@ def main() -> None:
 
     best_metrics: dict[str, float] = {}
 
-    # Stadio A: warm-up della sola testa finale
+    # Stadio A: warm-up della sola testa finale (o unica fase per dual_fusion con backbone congelati)
     if args.epochs_head > 0:
         set_trainable_stage(model, args.model, "head")
         trainable, total = count_parameters(model)
-        print(f"\n--- Stadio A (head warm-up) | params addestrabili: {trainable:,}/{total:,} ---")
+        print(f"\n--- Stadio A (head warm-up / fusion) | params addestrabili: {trainable:,}/{total:,} ---")
         opt_head = torch.optim.AdamW(
             get_optimizer_param_groups(model, args.model, 0.0, args.head_lr, args.weight_decay)
+        )
+        head_only = args.epochs_ft <= 0
+        sched_head = (
+            torch.optim.lr_scheduler.CosineAnnealingLR(opt_head, T_max=args.epochs_head, eta_min=1e-6)
+            if head_only
+            else None
         )
         _, best_metrics = _run_stage(
             "StageA",
@@ -317,11 +365,13 @@ def main() -> None:
             val_loader,
             criterion,
             opt_head,
-            scheduler=None,
+            scheduler=sched_head,
             epochs=args.epochs_head,
             device=device,
             use_amp=use_amp,
-            patience=0,
+            patience=args.patience if head_only else 0,
+            label_smoothing=args.label_smoothing,
+            eval_init=is_dual_fusion,
             on_best=_save_best,
         )
 
@@ -350,6 +400,8 @@ def main() -> None:
             device=device,
             use_amp=use_amp,
             patience=args.patience,
+            label_smoothing=args.label_smoothing,
+            eval_init=is_dual_fusion and args.epochs_head <= 0,
             on_best=_save_best,
         )
 

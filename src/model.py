@@ -1,16 +1,18 @@
 """Factory modelli di Action Recognition, fine-tuning a 2 stadi e checkpoint offline.
 
-Supporta: r2plus1d_18, s3d, mc3_18, r3d_18, mvit_v2_s (torchvision.models.video).
+Supporta: r2plus1d_18, s3d, mc3_18, r3d_18, mvit_v2_s, dual_s3d_r2p1d (torchvision.models.video).
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torchvision.models import video as tv_video
 
 
@@ -24,7 +26,7 @@ MVIT_STD = (0.225, 0.225, 0.225)
 class ModelSpec:
     """Metadati e costruttore per ciascuna architettura video supportata."""
 
-    builder: Callable[..., nn.Module]
+    builder: Callable[..., nn.Module] | None
     weights: Any
     head_attr: str
     img_size: int
@@ -79,7 +81,245 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         std=MVIT_STD,
         family="mvit",
     ),
+    "dual_s3d_r2p1d": ModelSpec(
+        builder=None,  # costruito tramite DualS3DR2Plus1DFusion
+        weights=None,
+        head_attr="fusion",
+        img_size=224,
+        mean=KINETICS_MEAN,
+        std=KINETICS_STD,
+        family="dual_fusion",
+    ),
 }
+
+
+def _freeze_eval_if_no_grad(module: nn.Module) -> None:
+    """Mantiene in eval() (proteggendo le BatchNorm) un modulo completamente congelato."""
+    if not any(p.requires_grad for p in module.parameters()):
+        module.eval()
+
+
+class DualFusionHead(nn.Module):
+    """Testa adattiva (Gated Residual Feature Fusion) per unire S3D@224 e R(2+1)D@112."""
+
+    def __init__(
+        self,
+        s3d_dim: int = 1024,
+        r2p1d_dim: int = 512,
+        fusion_dim: int = 128,
+        num_classes: int = 1,
+        dropout: float = 0.5,
+        branch_dropout: float = 0.2,
+        init_s3d_weight: float = 0.6,
+    ) -> None:
+        super().__init__()
+        self.fusion_dim = int(fusion_dim)
+        self.branch_dropout = float(branch_dropout)
+
+        self.proj_s3d = nn.Sequential(
+            nn.LayerNorm(s3d_dim),
+            nn.Dropout(p=dropout),
+            nn.Linear(s3d_dim, self.fusion_dim),
+            nn.GELU(),
+        )
+        self.proj_r2p = nn.Sequential(
+            nn.LayerNorm(r2p1d_dim),
+            nn.Dropout(p=dropout),
+            nn.Linear(r2p1d_dim, self.fusion_dim),
+            nn.GELU(),
+        )
+        self.branch_gate = nn.Sequential(
+            nn.LayerNorm(self.fusion_dim * 2),
+            nn.Dropout(p=dropout),
+            nn.Linear(self.fusion_dim * 2, 1),
+        )
+        self.feature_gate = nn.Linear(self.fusion_dim * 2, self.fusion_dim)
+        self.delta_head = nn.Sequential(
+            nn.LayerNorm(self.fusion_dim),
+            nn.Dropout(p=dropout),
+            nn.Linear(self.fusion_dim, num_classes),
+        )
+        self._init_residual_start(init_s3d_weight)
+
+    def _init_residual_start(self, init_s3d_weight: float) -> None:
+        """Parte esattamente dal bilanciamento residuo (es. 0.6 S3D + 0.4 R(2+1)D) con delta=0."""
+        w = min(max(float(init_s3d_weight), 0.05), 0.95)
+        gate_linear = self.branch_gate[-1]
+        assert isinstance(gate_linear, nn.Linear)
+        nn.init.zeros_(gate_linear.weight)
+        nn.init.constant_(gate_linear.bias, math.log(w / (1.0 - w)))
+
+        delta_linear = self.delta_head[-1]
+        assert isinstance(delta_linear, nn.Linear)
+        nn.init.zeros_(delta_linear.weight)
+        nn.init.zeros_(delta_linear.bias)
+
+    def forward(
+        self,
+        f_s3d: torch.Tensor,
+        logit_s3d: torch.Tensor,
+        f_r2p: torch.Tensor,
+        logit_r2p: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        u_s3d = self.proj_s3d(f_s3d)
+        u_r2p = self.proj_r2p(f_r2p)
+
+        keep_s3d: torch.Tensor | None = None
+        keep_r2p: torch.Tensor | None = None
+        if self.training and self.branch_dropout > 0.0:
+            bsz = u_s3d.size(0)
+            rand = torch.rand(bsz, 1, device=u_s3d.device)
+            half_p = 0.5 * self.branch_dropout
+            drop_s3d = (rand < half_p).to(u_s3d.dtype)
+            drop_r2p = ((rand >= half_p) & (rand < self.branch_dropout)).to(u_s3d.dtype)
+            keep_s3d = 1.0 - drop_s3d
+            keep_r2p = 1.0 - drop_r2p
+            u_s3d = u_s3d * keep_s3d
+            u_r2p = u_r2p * keep_r2p
+
+        joint = torch.cat([u_s3d, u_r2p], dim=1)
+        alpha = torch.sigmoid(self.branch_gate(joint))
+        feat_g = torch.sigmoid(self.feature_gate(joint))
+
+        if keep_s3d is not None and keep_r2p is not None:
+            alpha = torch.where(keep_s3d == 0.0, torch.zeros_like(alpha), alpha)
+            alpha = torch.where(keep_r2p == 0.0, torch.ones_like(alpha), alpha)
+            feat_g = torch.where(keep_s3d == 0.0, torch.zeros_like(feat_g), feat_g)
+            feat_g = torch.where(keep_r2p == 0.0, torch.ones_like(feat_g), feat_g)
+
+        base_logit = alpha * logit_s3d + (1.0 - alpha) * logit_r2p
+        fused = feat_g * u_s3d + (1.0 - feat_g) * u_r2p
+        delta_logit = self.delta_head(fused)
+        return base_logit + delta_logit, alpha
+
+
+class DualS3DR2Plus1DFusion(nn.Module):
+    """Modello unico Multi-Scale Dual-Backbone: S3D (224x224) + R(2+1)D-18 (112x112)."""
+
+    def __init__(
+        self,
+        pretrained: bool = False,
+        num_classes: int = 1,
+        dropout: float = 0.5,
+        backbone_dropout: float = 0.3,
+        fusion_dim: int = 128,
+        branch_dropout: float = 0.2,
+        init_s3d_weight: float = 0.6,
+        r2p1d_size: int = 112,
+    ) -> None:
+        super().__init__()
+        self.r2p1d_size = int(r2p1d_size)
+        self.fusion_dim = int(fusion_dim)
+        self.branch_dropout = float(branch_dropout)
+
+        self.s3d = build_action_model(
+            name="s3d",
+            pretrained=pretrained,
+            num_classes=num_classes,
+            dropout=backbone_dropout,
+        )
+        self.r2p1d = build_action_model(
+            name="r2plus1d_18",
+            pretrained=pretrained,
+            num_classes=num_classes,
+            dropout=backbone_dropout,
+        )
+
+        s3d_dim = int(self.s3d.classifier[1].in_channels)
+        r2p1d_dim = int(self.r2p1d.fc[1].in_features)
+        self.fusion = DualFusionHead(
+            s3d_dim=s3d_dim,
+            r2p1d_dim=r2p1d_dim,
+            fusion_dim=fusion_dim,
+            num_classes=num_classes,
+            dropout=dropout,
+            branch_dropout=branch_dropout,
+            init_s3d_weight=init_s3d_weight,
+        )
+        self.last_alpha: torch.Tensor | None = None
+
+    def train(self, mode: bool = True) -> "DualS3DR2Plus1DFusion":
+        """Mantiene in eval() i blocchi backbone congelati per non alterarne le BatchNorm."""
+        super().train(mode)
+        if mode:
+            _freeze_eval_if_no_grad(self.s3d)
+            for block in self.s3d.features:
+                _freeze_eval_if_no_grad(block)
+            _freeze_eval_if_no_grad(self.r2p1d)
+            for name in ("stem", "layer1", "layer2", "layer3", "layer4"):
+                _freeze_eval_if_no_grad(getattr(self.r2p1d, name))
+        return self
+
+    def _downsample_for_r2p1d(self, x: torch.Tensor) -> torch.Tensor:
+        b, c, t, h, w = x.shape
+        if h == self.r2p1d_size and w == self.r2p1d_size:
+            return x
+        x_2d = x.permute(0, 2, 1, 3, 4).reshape(b * t, c, h, w)
+        x_small = F.interpolate(
+            x_2d,
+            size=(self.r2p1d_size, self.r2p1d_size),
+            mode="bilinear",
+            align_corners=False,
+            antialias=True,
+        )
+        return x_small.reshape(b, t, c, self.r2p1d_size, self.r2p1d_size).permute(0, 2, 1, 3, 4).contiguous()
+
+    def _forward_s3d(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        feat_map = self.s3d.avgpool(self.s3d.features(x))
+        f_s3d = feat_map.mean(dim=(2, 3, 4))
+        logit_s3d = self.s3d.classifier(feat_map).mean(dim=(2, 3, 4))
+        return f_s3d, logit_s3d
+
+    def _forward_r2p1d(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        x_small = self._downsample_for_r2p1d(x)
+        h = self.r2p1d.stem(x_small)
+        h = self.r2p1d.layer1(h)
+        h = self.r2p1d.layer2(h)
+        h = self.r2p1d.layer3(h)
+        h = self.r2p1d.layer4(h)
+        f_r2p = self.r2p1d.avgpool(h).flatten(1)
+        logit_r2p = self.r2p1d.fc(f_r2p)
+        return f_r2p, logit_r2p
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        s3d_grad = torch.is_grad_enabled() and (
+            x.requires_grad or any(p.requires_grad for p in self.s3d.parameters())
+        )
+        with torch.set_grad_enabled(s3d_grad):
+            f_s3d, logit_s3d = self._forward_s3d(x)
+
+        r2p_grad = torch.is_grad_enabled() and (
+            x.requires_grad or any(p.requires_grad for p in self.r2p1d.parameters())
+        )
+        with torch.set_grad_enabled(r2p_grad):
+            f_r2p, logit_r2p = self._forward_r2p1d(x)
+
+        logit, alpha = self.fusion(f_s3d, logit_s3d, f_r2p, logit_r2p)
+        self.last_alpha = alpha.detach()
+        return logit
+
+
+def load_dual_fusion_backbones(
+    model: DualS3DR2Plus1DFusion,
+    s3d_checkpoint: str | Path,
+    r2p1d_checkpoint: str | Path,
+    device: str | torch.device = "cpu",
+) -> None:
+    """Inizializza i due rami di DualS3DR2Plus1DFusion dai checkpoint v2 gia' addestrati."""
+    s3d_ckpt = torch.load(Path(s3d_checkpoint), map_location=device, weights_only=False)
+    r2p_ckpt = torch.load(Path(r2p1d_checkpoint), map_location=device, weights_only=False)
+
+    if s3d_ckpt.get("model_name") != "s3d":
+        raise ValueError(
+            f"--s3d-weights deve essere un checkpoint 's3d', trovato '{s3d_ckpt.get('model_name')}' in {s3d_checkpoint}"
+        )
+    if r2p_ckpt.get("model_name") != "r2plus1d_18":
+        raise ValueError(
+            f"--r2p1d-weights deve essere un checkpoint 'r2plus1d_18', trovato '{r2p_ckpt.get('model_name')}' in {r2p1d_checkpoint}"
+        )
+
+    model.s3d.load_state_dict(s3d_ckpt["state_dict"])
+    model.r2p1d.load_state_dict(r2p_ckpt["state_dict"])
 
 
 def get_model_spec(name: str) -> ModelSpec:
@@ -120,6 +360,9 @@ def build_action_model(
     pretrained: bool = True,
     num_classes: int = 1,
     dropout: float = 0.3,
+    fusion_dim: int = 128,
+    branch_dropout: float = 0.2,
+    init_s3d_weight: float = 0.6,
 ) -> nn.Module:
     """Costruisce il modello di Action Recognition con testa Dropout + Linear/Conv3d.
 
@@ -127,6 +370,15 @@ def build_action_model(
     Output: logits grezzi di shape ``(B, num_classes)``.
     """
     spec = get_model_spec(name)
+    if spec.family == "dual_fusion":
+        return DualS3DR2Plus1DFusion(
+            pretrained=pretrained,
+            num_classes=num_classes,
+            dropout=dropout,
+            fusion_dim=fusion_dim,
+            branch_dropout=branch_dropout,
+            init_s3d_weight=init_s3d_weight,
+        )
     weights = spec.weights if pretrained else None
     model = spec.builder(weights=weights)
     _replace_head(model, spec, num_classes=num_classes, dropout=dropout)
@@ -175,6 +427,14 @@ def set_trainable_stage(model: nn.Module, model_name: str, stage: str) -> None:
             _set_module_grad(block, True)
         if hasattr(model, "norm"):
             _set_module_grad(model.norm, True)
+    elif spec.family == "dual_fusion":
+        # Sblocca solo gli ultimi blocchi profondi di S3D + layer4 di R(2+1)D (+ testa fusion)
+        n_s3d = len(model.s3d.features)
+        for block in model.s3d.features[n_s3d - 3 :]:
+            _set_module_grad(block, True)
+        _set_module_grad(model.s3d.classifier, True)
+        _set_module_grad(model.r2p1d.layer4, True)
+        _set_module_grad(model.r2p1d.fc, True)
 
 
 def get_optimizer_param_groups(
@@ -243,6 +503,9 @@ def save_checkpoint(
         "config": _sanitize_for_checkpoint(config_dict or {}),
         "state_dict": model.state_dict(),
     }
+    if isinstance(model, DualS3DR2Plus1DFusion):
+        payload["fusion_dim"] = model.fusion_dim
+        payload["branch_dropout"] = model.branch_dropout
     if extra:
         payload["extra"] = _sanitize_for_checkpoint(extra)
     torch.save(payload, out_path)
@@ -258,12 +521,16 @@ def load_checkpoint(
     model_name = ckpt["model_name"]
     num_classes = int(ckpt.get("num_classes", 1))
     dropout = float(ckpt.get("dropout", 0.3))
+    fusion_dim = int(ckpt.get("fusion_dim", 128))
+    branch_dropout = float(ckpt.get("branch_dropout", 0.2))
 
     model = build_action_model(
         name=model_name,
         pretrained=False,
         num_classes=num_classes,
         dropout=dropout,
+        fusion_dim=fusion_dim,
+        branch_dropout=branch_dropout,
     )
     model.load_state_dict(ckpt["state_dict"])
     model.to(device)

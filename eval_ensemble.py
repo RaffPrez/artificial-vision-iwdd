@@ -133,14 +133,35 @@ def _fmt_row(name: str, m: dict[str, Any]) -> str:
     )
 
 
+def _blend_many_chunks(
+    chunks_list: list[dict[str, list[tuple[float, float, float]]]],
+    weights: list[float],
+) -> dict[str, list[tuple[float, float, float]]]:
+    """Combina gli score chunk-per-chunk di N modelli (media pesata causale)."""
+    tot = sum(weights) or 1.0
+    norm_w = [w / tot for w in weights]
+    blended: dict[str, list[tuple[float, float, float]]] = {}
+    for stem, list_0 in chunks_list[0].items():
+        n = min(len(c[stem]) for c in chunks_list)
+        blended[stem] = [
+            (
+                list_0[i][0],
+                list_0[i][1],
+                sum(w * c[stem][i][2] for w, c in zip(norm_w, chunks_list)),
+            )
+            for i in range(n)
+        ]
+    return blended
+
+
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Valutazione Holdout-first di singoli modelli ed Ensemble")
+    parser = argparse.ArgumentParser(description="Valutazione Holdout-first di singoli modelli (es. fusion) ed Ensemble")
     parser.add_argument(
         "--weights",
         type=Path,
-        nargs=2,
+        nargs="+",
         required=True,
-        help="Due checkpoint action (.pt), es: weights/s3d_v2.pt weights/r2plus1d_v2.pt",
+        help="Uno o piu' checkpoint action (.pt), es: weights/dual_fusion_v2.pt oppure weights/s3d_v2.pt weights/r2plus1d_v2.pt",
     )
     parser.add_argument("--videos", type=Path, default=config.VAL_DIR / "videos")
     parser.add_argument("--labels", type=Path, default=config.VAL_DIR / "labels")
@@ -150,9 +171,141 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def _main_single(args: argparse.Namespace, device: torch.device) -> None:
+    """Valutazione Holdout-first per singolo modello (es. dual_s3d_r2p1d)."""
+    wp = args.weights[0]
+    name = wp.stem
+    print(f"Device: {device} | Modello singolo: {wp}")
+
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+
+    model, meta = load_checkpoint(wp, device=device)
+
+    all_train_recs = load_video_records(args.train_dir)
+    _, holdout_recs = split_records_stratified(
+        all_train_recs, holdout_frac=config.HOLDOUT_FRAC, seed=config.SEED
+    )
+    holdout_paths = [r.video_path for r in holdout_recs]
+    holdout_gt_all = ev.load_ground_truth(str(args.train_dir / "labels"))
+    holdout_gt = {r.stem: holdout_gt_all[r.stem] for r in holdout_recs}
+
+    print(f"\n[1/2] Estrazione su HOLDOUT ({len(holdout_paths)} video di train/)...")
+    hold_chunks = _extract_model_chunks(holdout_paths, model, meta, device, stride_sec=args.stride_sec)
+    peak_gib = torch.cuda.max_memory_allocated(device) / (1024 ** 3) if device.type == "cuda" else None
+
+    print("\n--- RISULTATI SU HOLDOUT (80 video — qui si sceglie la soglia!) ---")
+    candidates: list[tuple[float, dict[str, Any]]] = []
+    for thr in (0.45, 0.50, 0.55):
+        m_h = _score_chunks(hold_chunks, holdout_gt, thr, gpu_gib=peak_gib)
+        print(_fmt_row(f"{name} (thr={thr:.2f})", m_h))
+        candidates.append((thr, m_h))
+
+    best_thr, best_hold_m = max(
+        candidates,
+        key=lambda item: (item[1]["f1"], -(item[1]["delay_abs_mean"] or 99.0), -abs(item[0] - 0.50)),
+    )
+    print(f"\n=> Miglior soglia su HOLDOUT: thr={best_thr:.2f} | Holdout F1={best_hold_m['f1']:.4f}")
+
+    val_paths = sorted(p for p in args.videos.iterdir() if p.is_file() and p.suffix.lower() == ".mp4")
+    val_gt = ev.load_ground_truth(str(args.labels))
+
+    print(f"\n[2/2] Verifica pulita su VAL ({len(val_paths)} video)...")
+    val_chunks = _extract_model_chunks(val_paths, model, meta, device, stride_sec=args.stride_sec)
+    peak_gib = torch.cuda.max_memory_allocated(device) / (1024 ** 3) if device.type == "cuda" else None
+
+    m_v50 = _score_chunks(val_chunks, val_gt, 0.50, gpu_gib=peak_gib)
+    m_vbest = _score_chunks(val_chunks, val_gt, best_thr, gpu_gib=peak_gib, write_dir=args.out_dir)
+
+    print("\n--- VERIFICA PULITA SU VAL (100 video) ---")
+    print(_fmt_row(f"{name} (thr=0.50)", m_v50))
+    if best_thr != 0.50:
+        print(_fmt_row(f"{name} (holdout-best @{best_thr:.2f})", m_vbest))
+
+    summary = {
+        "weights": [str(wp)],
+        "holdout_best_cfg": {"threshold": best_thr},
+        "peak_gpu_gib": peak_gib,
+        "holdout": {"best": best_hold_m},
+        "val": {"thr_050": m_v50, "holdout_best": m_vbest},
+    }
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    (args.out_dir / "ensemble_report.json").write_text(
+        json.dumps(summary, indent=2), encoding="utf-8"
+    )
+    print(f"\nPredizioni e report salvati in: {args.out_dir}")
+
+
 def main() -> None:
     args = parse_args()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    if len(args.weights) == 1:
+        _main_single(args, device)
+        return
+
+    if len(args.weights) > 2:
+        # Ensemble generico a N>=3 modelli (pesi uguali, soglia scelta su holdout)
+        names = [w.stem for w in args.weights]
+        print(f"Device: {device} | Ensemble ({len(args.weights)} modelli): {', '.join(str(w) for w in args.weights)}")
+        if device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(device)
+        loaded = [load_checkpoint(w, device=device) for w in args.weights]
+
+        all_train_recs = load_video_records(args.train_dir)
+        _, holdout_recs = split_records_stratified(
+            all_train_recs, holdout_frac=config.HOLDOUT_FRAC, seed=config.SEED
+        )
+        holdout_paths = [r.video_path for r in holdout_recs]
+        holdout_gt_all = ev.load_ground_truth(str(args.train_dir / "labels"))
+        holdout_gt = {r.stem: holdout_gt_all[r.stem] for r in holdout_recs}
+
+        print(f"\n[1/2] Estrazione su HOLDOUT ({len(holdout_paths)} video di train/)...")
+        hold_list = []
+        for nm, (m, m_meta) in zip(names, loaded):
+            print(f"  -> {nm}...")
+            hold_list.append(_extract_model_chunks(holdout_paths, m, m_meta, device, stride_sec=args.stride_sec))
+        peak_gib = torch.cuda.max_memory_allocated(device) / (1024 ** 3) if device.type == "cuda" else None
+
+        eq_w = [1.0] * len(loaded)
+        hold_ens = _blend_many_chunks(hold_list, eq_w)
+        print("\n--- RISULTATI SU HOLDOUT (80 video) ---")
+        for nm, h_ch in zip(names, hold_list):
+            print(_fmt_row(f"{nm} (thr=0.50)", _score_chunks(h_ch, holdout_gt, 0.50, gpu_gib=peak_gib)))
+        cands = []
+        for thr in (0.45, 0.50, 0.55):
+            m_e = _score_chunks(hold_ens, holdout_gt, thr, gpu_gib=peak_gib)
+            print(_fmt_row(f"ENS-{len(loaded)} eq thr={thr:.2f}", m_e))
+            cands.append((thr, m_e))
+        best_thr, best_hold_m = max(cands, key=lambda item: (item[1]["f1"], -(item[1]["delay_abs_mean"] or 99.0)))
+
+        val_paths = sorted(p for p in args.videos.iterdir() if p.is_file() and p.suffix.lower() == ".mp4")
+        val_gt = ev.load_ground_truth(str(args.labels))
+        print(f"\n[2/2] Verifica pulita su VAL ({len(val_paths)} video)...")
+        val_list = []
+        for nm, (m, m_meta) in zip(names, loaded):
+            print(f"  -> {nm}...")
+            val_list.append(_extract_model_chunks(val_paths, m, m_meta, device, stride_sec=args.stride_sec))
+        peak_gib = torch.cuda.max_memory_allocated(device) / (1024 ** 3) if device.type == "cuda" else None
+        val_ens = _blend_many_chunks(val_list, eq_w)
+        m_vbest = _score_chunks(val_ens, val_gt, best_thr, gpu_gib=peak_gib, write_dir=args.out_dir)
+        print("\n--- VERIFICA PULITA SU VAL (100 video) ---")
+        print(_fmt_row(f"ENS-{len(loaded)} holdout-best @{best_thr:.2f}", m_vbest))
+        args.out_dir.mkdir(parents=True, exist_ok=True)
+        (args.out_dir / "ensemble_report.json").write_text(
+            json.dumps(
+                {
+                    "weights": [str(w) for w in args.weights],
+                    "holdout_best_cfg": {"weights": eq_w, "threshold": best_thr},
+                    "peak_gpu_gib": peak_gib,
+                    "holdout": {"ensemble_best": best_hold_m},
+                    "val": {"ensemble_holdout_best": m_vbest},
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        return
 
     wp_a, wp_b = args.weights
     name_a, name_b = wp_a.stem, wp_b.stem
