@@ -317,6 +317,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--persistence", type=int, default=config.PERSISTENCE_K)
     parser.add_argument("--smooth-prev", action="store_true", default=config.SMOOTH_PREV)
     parser.add_argument("--stride-sec", type=float, default=None)
+    parser.add_argument(
+        "--onset-rule",
+        type=str,
+        default=config.ONSET_RULE,
+        choices=["floor_end_of_detecting_chunk", "floor_end_of_first_chunk_in_streak", "round_end", "mid"],
+        help="Con chunk sovrapposti + persistenza usare floor_end_of_first_chunk_in_streak",
+    )
     parser.add_argument("--use-yolo", action="store_true", help="Abilita gating YOLO + ByteTrack")
     parser.add_argument("--yolo-world", action="store_true", help="Usa YOLO-World (attori + rifiuti)")
     parser.add_argument("--yolo-weights", type=str, default=None, help="Pesi YOLO locali")
@@ -331,7 +338,10 @@ def main() -> None:
     results_dir = Path(args.results)
     results_dir.mkdir(parents=True, exist_ok=True)
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = torch.device(
+        "cuda" if torch.cuda.is_available()
+        else ("mps" if torch.backends.mps.is_available() else "cpu")
+    )
     weights_paths = resolve_action_weights_list(args.weights)
     if args.ensemble_weights is not None:
         if len(args.ensemble_weights) != len(weights_paths):
@@ -363,7 +373,7 @@ def main() -> None:
         threshold=args.threshold,
         persistence_k=args.persistence,
         smooth_prev=args.smooth_prev,
-        onset_rule=config.ONSET_RULE,
+        onset_rule=args.onset_rule,
     )
 
     if device.type == "cuda":
