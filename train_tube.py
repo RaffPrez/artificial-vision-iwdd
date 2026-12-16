@@ -362,6 +362,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--lr-head", type=float, default=1e-3)
     parser.add_argument("--lr-backbone", type=float, default=1e-4)
     parser.add_argument("--weight-decay", type=float, default=1e-3)
+    parser.add_argument(
+        "--pos-weight",
+        type=float,
+        default=1.0,
+        help="Peso classe positiva nella BCE (default 1.0 per evitare falsi allarmi su multi-tubo; <=0 usa auto n_neg/n_pos)",
+    )
     parser.add_argument("--patience", type=int, default=5)
     parser.add_argument("--num-workers", type=int, default=2)
     parser.add_argument("--max-videos", type=int, default=None, help="Limita numero video (smoke test)")
@@ -403,7 +409,8 @@ def main() -> None:
 
     n_pos = sum(1 for it in train_items if it["label"] == 1)
     n_neg = max(1, len(train_items) - n_pos)
-    pos_weight = torch.tensor([min(3.5, n_neg / max(1, n_pos))], dtype=torch.float32, device=device)
+    pw_val = float(args.pos_weight) if args.pos_weight > 0 else min(3.5, n_neg / max(1, n_pos))
+    pos_weight = torch.tensor([pw_val], dtype=torch.float32, device=device)
     print(f"Tubi train: {len(train_items)} ({n_pos} pos / {n_neg} neg, pos_weight={pos_weight.item():.2f}) | holdout: {len(hold_items)}")
 
     pin = device.type == "cuda"

@@ -23,6 +23,7 @@ Regola: ogni esperimento riporta le metriche ufficiali prodotte da `eval.py --st
 | E07-ens-3m | v2 | **Ensemble** `s3d_v2 + r2plus1d_v2 + mvit_v2` (1/3) | Nessuno | `thr=0.50, k=1, smooth=False` | **0.7021** | **0.750** / 0.660 | 2.121 | 0.640 / **0.680** | **5** / 5 / 11 | 0.437 | Trio 3 architetture diverse (pesi uguali, no tuning su val): eguaglia record val, minimo `early` (`5`), `day=0.699`, `night=0.727`, `low=1.000` |
 | E08-ens-3m-050 | v2 | **Ensemble** `0.3×s3d_v2 + 0.2×r2plus1d_v2 + 0.5×mvit_v2` | Nessuno | `thr=0.50, k=1, smooth=False` | **0.7021** | **0.750** / 0.660 | 1.970 | 0.680 / 0.640 | 7 / **3** / 9 | 0.436 | **Miglior Trio `@thr=0.50` su holdout (`F1=0.7714`, `FA=1`)**: eguaglia record val, `FA=3`, `D=1.97s`, `day=0.690`, `night=0.800` |
 | E08-ens-3m-045 | v2 | Ensemble `0.6×s3d_v2 + 0.1×r2plus1d_v2 + 0.3×mvit_v2` | Nessuno | `thr=0.45, k=1, smooth=False` | 0.6327 | 0.646 / 0.620 | 1.903 | 0.640 / 0.600 | 9 / 7 / 9 | 0.436 | Holdout globale (`F1=0.7838`) ma su val crolla: conferma di **scartare `thr=0.45`** e tenere `thr=0.50` |
+| E09-tube | v2b | `s3d` Crop-Tube (`s3d_tube.pt`) | `yolov8n + ByteTrack` | `thr=0.65, max 4 tubi + full` | 0.5085 | 0.441 / 0.600 | **1.700** | 0.560 / 0.640 | 17 / 20 / **2** | 0.446 | Holdout `0.7273` (`thr=0.65`, `m=4`): abbatte i `missed` a **`2`** su val, ma il `max` su 4–5 tubi + `pos_weight=2.84` fa esplodere `FA` (`20`) ed `early` (`17`) (scartata) |
 
 ### E06 — Chunk sovrapposti + persistenza (FabioBranch, `run_overlap_grid.py`)
 
