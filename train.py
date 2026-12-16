@@ -40,6 +40,28 @@ def set_seed(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
+class ModelEMA:
+    """Media mobile esponenziale dei pesi (ombra non addestrabile per migliore generalizzazione OOD)."""
+
+    def __init__(self, model: nn.Module, decay: float = 0.97) -> None:
+        self.module = copy.deepcopy(model).eval()
+        for p in self.module.parameters():
+            p.requires_grad_(False)
+        self.decay = float(decay)
+        self.updates = 0
+
+    def update(self, model: nn.Module) -> None:
+        self.updates += 1
+        d = min(self.decay, (1.0 + self.updates) / (10.0 + self.updates))
+        src = model.state_dict()
+        with torch.no_grad():
+            for k, v in self.module.state_dict().items():
+                if v.dtype.is_floating_point:
+                    v.mul_(d).add_(src[k].detach(), alpha=1.0 - d)
+                else:
+                    v.copy_(src[k])
+
+
 def _compute_binary_metrics(
     logits: torch.Tensor, targets: torch.Tensor, threshold: float = 0.5
 ) -> dict[str, float]:
@@ -71,6 +93,8 @@ def _run_epoch(
     use_amp: bool = False,
     grad_clip: float = 1.0,
     label_smoothing: float = 0.0,
+    mixup_alpha: float = 0.0,
+    ema: ModelEMA | None = None,
 ) -> dict[str, float]:
     """Esegue un'epoca di training (se optimizer != None) o di validazione."""
     is_train = optimizer is not None
@@ -91,6 +115,12 @@ def _run_epoch(
             else:
                 loss_targets = targets
 
+            if is_train and mixup_alpha > 0.0 and clips.size(0) >= 2:
+                lam = float(torch.distributions.Beta(mixup_alpha, mixup_alpha).sample().item())
+                perm = torch.randperm(clips.size(0), device=clips.device)
+                clips = lam * clips + (1.0 - lam) * clips[perm]
+                loss_targets = lam * loss_targets + (1.0 - lam) * loss_targets[perm]
+
             if is_train:
                 optimizer.zero_grad(set_to_none=True)
 
@@ -110,6 +140,8 @@ def _run_epoch(
                     loss.backward()
                     nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
                     optimizer.step()
+                if ema is not None:
+                    ema.update(model)
 
             batch_size = targets.size(0)
             total_loss += float(loss.item()) * batch_size
@@ -127,7 +159,7 @@ def _run_stage(
     stage_label: str,
     model: nn.Module,
     train_loader: DataLoader,
-    val_loader: DataLoader,
+    val_loader: DataLoader | None,
     criterion: nn.Module,
     optimizer: torch.optim.Optimizer,
     scheduler: torch.optim.lr_scheduler.LRScheduler | None,
@@ -138,15 +170,19 @@ def _run_stage(
     label_smoothing: float = 0.0,
     eval_init: bool = False,
     on_best: Callable[[dict[str, float]], None] | None = None,
+    mixup_alpha: float = 0.0,
+    ema_decay: float = 0.0,
 ) -> tuple[dict[str, torch.Tensor], dict[str, float]]:
-    """Esegue piu' epoche per uno stadio salvando i pesi con miglior val_loss."""
+    """Esegue piu' epoche per uno stadio salvando i pesi migliori (o finali EMA se val_loader=None)."""
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp) if device.type == "cuda" else None
+    ema = ModelEMA(model, decay=ema_decay) if ema_decay > 0.0 else None
     best_val_loss = float("inf")
     best_metrics: dict[str, float] = {}
     best_state = copy.deepcopy(model.state_dict())
     no_improve = 0
+    last_train_m: dict[str, float] = {}
 
-    if eval_init:
+    if eval_init and val_loader is not None:
         init_m = _run_epoch(model, val_loader, criterion, device, use_amp=use_amp)
         best_val_loss = init_m["loss"]
         best_metrics = dict(init_m)
@@ -169,12 +205,23 @@ def _run_stage(
             scaler=scaler,
             use_amp=use_amp,
             label_smoothing=label_smoothing,
+            mixup_alpha=mixup_alpha,
+            ema=ema,
         )
-        val_m = _run_epoch(model, val_loader, criterion, device, use_amp=use_amp)
+        last_train_m = train_m
         if scheduler is not None:
             scheduler.step()
 
         dt = time.perf_counter() - t0
+        if val_loader is None:
+            print(
+                f"[{stage_label} {epoch:02d}/{epochs:02d}] "
+                f"train_loss={train_m['loss']:.4f} f1={train_m['f1']:.3f} ({dt:.1f}s)"
+            )
+            continue
+
+        eval_model = ema.module if ema is not None else model
+        val_m = _run_epoch(eval_model, val_loader, criterion, device, use_amp=use_amp)
         print(
             f"[{stage_label} {epoch:02d}/{epochs:02d}] "
             f"train_loss={train_m['loss']:.4f} f1={train_m['f1']:.3f} | "
@@ -185,17 +232,31 @@ def _run_stage(
         if val_m["loss"] < best_val_loss:
             best_val_loss = val_m["loss"]
             best_metrics = dict(val_m)
-            best_state = copy.deepcopy(model.state_dict())
+            best_state = copy.deepcopy(eval_model.state_dict())
             no_improve = 0
             if on_best is not None:
-                on_best(best_metrics)
+                if ema is not None:
+                    raw_state = copy.deepcopy(model.state_dict())
+                    model.load_state_dict(best_state)
+                    on_best(best_metrics)
+                    model.load_state_dict(raw_state)
+                else:
+                    on_best(best_metrics)
         else:
             no_improve += 1
             if patience > 0 and no_improve >= patience:
                 print(f"[{stage_label}] Early stopping all'epoca {epoch} (patience={patience}).")
                 break
 
-    model.load_state_dict(best_state)
+    if val_loader is None and epochs > 0:
+        final_model = ema.module if ema is not None else model
+        best_state = copy.deepcopy(final_model.state_dict())
+        best_metrics = dict(last_train_m)
+        model.load_state_dict(best_state)
+        if on_best is not None:
+            on_best(best_metrics)
+    else:
+        model.load_state_dict(best_state)
     return best_state, best_metrics
 
 
@@ -250,6 +311,7 @@ def _load_dataloaders(
         std=std,
         max_videos=args.max_videos,
         cache_dir=args.cache_dir,
+        pos_per_video=args.pos_per_video,
     )
 
 
@@ -272,6 +334,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--dropout", type=float, default=0.3)
     parser.add_argument("--label-smoothing", type=float, default=0.0, help="Label smoothing binario in training (es. 0.05 anti-overfit OOD)")
+    parser.add_argument("--pos-per-video", type=int, default=1, help="Clip positive campionate per video positivo in train (es. 2 per bilanciare)")
+    parser.add_argument("--mixup-alpha", type=float, default=0.0, help="Beta alpha per Video MixUp in Stage B (0=off, es. 0.2)")
+    parser.add_argument("--ema-decay", type=float, default=0.0, help="Decay EMA dei pesi in Stage B (0=off, es. 0.97)")
     parser.add_argument("--s3d-weights", type=Path, default=config.WEIGHTS_DIR / "s3d_v2.pt", help="Checkpoint s3d v2 per dual_s3d_r2p1d")
     parser.add_argument("--r2p1d-weights", type=Path, default=config.WEIGHTS_DIR / "r2plus1d_v2.pt", help="Checkpoint r2plus1d v2 per dual_s3d_r2p1d")
     parser.add_argument("--fusion-dim", type=int, default=128, help="Dimensione latente della testa di fusione (dual_s3d_r2p1d)")
@@ -403,6 +468,8 @@ def main() -> None:
             label_smoothing=args.label_smoothing,
             eval_init=is_dual_fusion and args.epochs_head <= 0,
             on_best=_save_best,
+            mixup_alpha=args.mixup_alpha,
+            ema_decay=args.ema_decay,
         )
 
     saved = save_checkpoint(

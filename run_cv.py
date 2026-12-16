@@ -100,11 +100,15 @@ def train_one_fold(
     img_size = args.img_size or spec.img_size
     use_amp = device.type == "cuda"
 
-    inner_train, inner_val = split_records_stratified(
-        train_recs, holdout_frac=0.10, seed=args.seed + fold_idx
-    )
-    if not inner_val:
-        raise RuntimeError("Validation interno vuoto: aumenta --max-videos o riduci --folds.")
+    if args.no_inner_val:
+        inner_train = train_recs
+        inner_val: list[VideoRecord] = []
+    else:
+        inner_train, inner_val = split_records_stratified(
+            train_recs, holdout_frac=0.10, seed=args.seed + fold_idx
+        )
+        if not inner_val:
+            raise RuntimeError("Validation interno vuoto: aumenta --max-videos o riduci --folds.")
 
     def _ds(recs: list[VideoRecord], is_train: bool) -> IWDDClipDataset:
         return IWDDClipDataset(
@@ -116,6 +120,7 @@ def train_one_fold(
             use_cache=args.use_cache,
             cache_dir=args.cache_dir,
             seed=args.seed + fold_idx,
+            pos_per_video=args.pos_per_video if is_train else 1,
         )
 
     pin = device.type == "cuda"
@@ -123,13 +128,20 @@ def train_one_fold(
         _ds(inner_train, True), batch_size=args.batch_size, shuffle=True,
         num_workers=args.num_workers, pin_memory=pin,
     )
-    val_loader = DataLoader(
-        _ds(inner_val, False), batch_size=args.batch_size, shuffle=False,
-        num_workers=args.num_workers, pin_memory=pin,
-    )
-    print(
-        f"  [fold {fold_idx}] train={len(inner_train)} video | val interno={len(inner_val)} video"
-    )
+    if args.no_inner_val:
+        val_loader = None
+        print(
+            f"  [fold {fold_idx}] train={len(inner_train)} video | no inner val "
+            f"(full fold, EMA={args.ema_decay}, MixUp={args.mixup_alpha}, pos/vid={args.pos_per_video})"
+        )
+    else:
+        val_loader = DataLoader(
+            _ds(inner_val, False), batch_size=args.batch_size, shuffle=False,
+            num_workers=args.num_workers, pin_memory=pin,
+        )
+        print(
+            f"  [fold {fold_idx}] train={len(inner_train)} video | val interno={len(inner_val)} video"
+        )
 
     model = build_action_model(
         name=args.model,
@@ -165,7 +177,8 @@ def train_one_fold(
         _run_stage(
             f"F{fold_idx}-A", model, train_loader, val_loader, criterion, opt, None,
             epochs=args.epochs_head, device=device, use_amp=use_amp, patience=0,
-            label_smoothing=args.label_smoothing, on_best=_save_best,
+            label_smoothing=args.label_smoothing,
+            on_best=(_save_best if (val_loader is not None or args.epochs_ft <= 0) else None),
         )
 
     if args.epochs_ft > 0:
@@ -182,6 +195,7 @@ def train_one_fold(
             f"F{fold_idx}-B", model, train_loader, val_loader, criterion, opt, sched,
             epochs=args.epochs_ft, device=device, use_amp=use_amp, patience=args.patience,
             label_smoothing=args.label_smoothing, on_best=_save_best,
+            mixup_alpha=args.mixup_alpha, ema_decay=args.ema_decay,
         )
 
 
@@ -276,7 +290,20 @@ def aggregate(
     lo, hi = bootstrap_f1_ci(evals_050, n_boot=n_boot)
     m050 = _metrics(evals_050)
     print(f"\nF1 pooled a thr=0.50: {m050['f1']:.4f}  (IC 95% bootstrap: [{lo:.4f}, {hi:.4f}])")
+    by_ev = ev.group_breakdown(evals_050, "event_type", t_max=10.0, m_target=2.0)
+    by_tod = ev.group_breakdown(evals_050, "time_of_day", t_max=10.0, m_target=2.0)
+    st_r = by_ev.get("static dumping", {}).get("recall", 0.0)
+    dy_r = by_ev.get("dynamic dumping", {}).get("recall", 0.0)
+    day_f1 = by_tod.get("day", {}).get("f1", 0.0)
+    night_f1 = by_tod.get("night", {}).get("f1", 0.0)
+    print(f"Breakdown thr=0.50: stR={st_r:.3f} dyR={dy_r:.3f} | day={day_f1:.3f} night={night_f1:.3f}")
     report["f1_thr050_ci95"] = [lo, hi]
+    report["breakdown_thr050"] = {
+        "static_recall": st_r,
+        "dynamic_recall": dy_r,
+        "day_f1": day_f1,
+        "night_f1": night_f1,
+    }
 
     per_fold = []
     for i in range(len(fold_files)):
@@ -313,6 +340,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--weight-decay", type=float, default=1e-4)
     p.add_argument("--dropout", type=float, default=0.3)
     p.add_argument("--label-smoothing", type=float, default=0.0)
+    p.add_argument("--pos-per-video", type=int, default=1)
+    p.add_argument("--mixup-alpha", type=float, default=0.0)
+    p.add_argument("--ema-decay", type=float, default=0.0)
+    p.add_argument("--no-inner-val", action="store_true", help="Addestra su tutto il fold con cosine + EMA senza val interno")
     p.add_argument("--patience", type=int, default=5)
     p.add_argument("--num-workers", type=int, default=2)
     p.add_argument("--seed", type=int, default=config.SEED)

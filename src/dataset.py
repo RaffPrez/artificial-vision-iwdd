@@ -286,13 +286,16 @@ def _build_clip_samples(
     records: Sequence[VideoRecord],
     include_hard_negatives: bool = True,
     is_train: bool = True,
+    pos_per_video: int = 1,
 ) -> list[ClipSample]:
     """Costruisce l'elenco di clip positive, negative e hard negative dai JSON."""
     samples: list[ClipSample] = []
     max_hn = getattr(config, "MAX_HARD_NEG_PER_POS", 2)
+    n_pos_clips = max(1, int(pos_per_video)) if is_train else 1
     for rec in records:
         if rec.is_positive:
-            samples.append(ClipSample(record=rec, label=1.0, kind="pos"))
+            for _ in range(n_pos_clips):
+                samples.append(ClipSample(record=rec, label=1.0, kind="pos"))
             pre_len = rec.onset - config.NEG_END_BEFORE
             if include_hard_negatives and pre_len >= config.CLIP_SEC:
                 if is_train and pre_len >= 2.5 * config.CLIP_SEC and max_hn >= 2:
@@ -321,8 +324,14 @@ class IWDDClipDataset(Dataset):
         use_cache: bool = False,
         cache_dir: Path | None = None,
         seed: int = config.SEED,
+        pos_per_video: int = 1,
     ) -> None:
-        self.samples = _build_clip_samples(records, include_hard_negatives=True, is_train=is_train)
+        self.samples = _build_clip_samples(
+            records,
+            include_hard_negatives=True,
+            is_train=is_train,
+            pos_per_video=pos_per_video,
+        )
         self.img_size = int(img_size)
         self.clip_len = int(clip_len)
         self.target_fps = float(target_fps)
@@ -443,6 +452,7 @@ def build_dataloaders(
     std: Sequence[float] = config.STD,
     max_videos: int | None = None,
     cache_dir: Path | None = None,
+    pos_per_video: int = 1,
 ) -> tuple[DataLoader, DataLoader]:
     """Costruisce train_loader e val_loader dallo split interno di dataset/train/."""
     records = load_video_records(config.TRAIN_DIR)
@@ -459,6 +469,7 @@ def build_dataloaders(
         use_cache=use_cache,
         cache_dir=cache_dir,
         seed=seed,
+        pos_per_video=pos_per_video,
     )
     val_ds = IWDDClipDataset(
         records=val_recs,
