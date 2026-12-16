@@ -421,7 +421,7 @@ def main() -> None:
         print(f"Warm-start dai pesi: {args.init_weights}")
         model, _ = load_checkpoint(args.init_weights, device=device)
     else:
-        model, _ = build_action_model(args.model, pretrained=True)
+        model = build_action_model(args.model, pretrained=True)
         model = model.to(device)
 
     criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
