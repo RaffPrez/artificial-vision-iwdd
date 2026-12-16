@@ -33,7 +33,7 @@ from src.crop_tube import build_chunk_tubes, crop_clip_to_roi
 from src.dataset import VideoRecord, load_video_records, split_records_stratified
 from src.detector_tracker import ActorDetectorTracker
 from src.model import (
-    MODEL_SPECS,
+    MODEL_REGISTRY,
     build_action_model,
     count_parameters,
     get_optimizer_param_groups,
@@ -167,8 +167,8 @@ def extract_tube_cache(
                 }
             )
 
-        if rec.label:
-            g = float(rec.onset_sec)
+        if rec.is_positive:
+            g = float(rec.onset)
             # 2 finestre positive attorno a g (in train), 1 finestra centrata su g (in holdout)
             pos_starts = [max(0.0, min(g - 0.4, max(0.0, dur - clip_sec)))]
             if split_name == "train" and dur >= g + 2.2:
@@ -349,7 +349,7 @@ def _run_epoch(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Training Actor-Centric Crop-Tube (YOLO+ByteTrack+Action)")
-    parser.add_argument("--model", type=str, default="s3d", choices=sorted(MODEL_SPECS.keys()))
+    parser.add_argument("--model", type=str, default="s3d", choices=sorted(MODEL_REGISTRY.keys()))
     parser.add_argument("--init-weights", type=Path, default=None, help="Opzionale: warm-start da .pt v2 (es. weights/s3d_v2.pt)")
     parser.add_argument("--yolo-weights", type=str, default="yolov8n.pt")
     parser.add_argument("--tracker", type=str, default="bytetrack.yaml")
@@ -373,10 +373,10 @@ def main() -> None:
     _seed_everything(config.SEED)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    spec = MODEL_SPECS[args.model]
-    img_size = int(spec["img_size"])
-    mean = tuple(spec["mean"])
-    std = tuple(spec["std"])
+    spec = MODEL_REGISTRY[args.model]
+    img_size = int(spec.img_size)
+    mean = tuple(spec.mean)
+    std = tuple(spec.std)
     print(f"Device: {device} | Modello Tube: {args.model} ({img_size}x{img_size}) | YOLO: {args.yolo_weights}")
 
     all_recs = load_video_records(config.TRAIN_DIR)
@@ -448,14 +448,35 @@ def main() -> None:
                     "std": std,
                 },
             }
-            save_checkpoint(model, args.output, best_meta)
+            save_checkpoint(
+                path=args.output,
+                model=model,
+                model_name=args.model,
+                num_classes=1,
+                dropout=0.3,
+                config_dict={
+                    "clip_len": config.CLIP_LEN,
+                    "target_fps": config.TARGET_FPS,
+                    "stride_sec": config.STRIDE_SEC,
+                    "img_size": img_size,
+                    "mean": mean,
+                    "std": std,
+                },
+                extra=best_meta,
+            )
 
     # Stadio A: Head warm-up
     set_trainable_stage(model, args.model, "head")
     tr_p, tot_p = count_parameters(model)
     print(f"\n--- Stadio A (head warm-up) | params: {tr_p:,}/{tot_p:,} ---")
     opt_a = torch.optim.AdamW(
-        get_optimizer_param_groups(model, args.model, lr_head=args.lr_head, lr_backbone=args.lr_backbone, weight_decay=args.weight_decay)
+        get_optimizer_param_groups(
+            model,
+            args.model,
+            backbone_lr=args.lr_backbone,
+            head_lr=args.lr_head,
+            weight_decay=args.weight_decay,
+        )
     )
     for ep in range(1, args.epochs_head + 1):
         t0 = time.perf_counter()
@@ -474,7 +495,13 @@ def main() -> None:
     tr_p, tot_p = count_parameters(model)
     print(f"\n--- Stadio B (fine-tuning selettivo) | params: {tr_p:,}/{tot_p:,} ---")
     opt_b = torch.optim.AdamW(
-        get_optimizer_param_groups(model, args.model, lr_head=args.lr_head * 0.5, lr_backbone=args.lr_backbone, weight_decay=args.weight_decay)
+        get_optimizer_param_groups(
+            model,
+            args.model,
+            backbone_lr=args.lr_backbone,
+            head_lr=args.lr_head * 0.5,
+            weight_decay=args.weight_decay,
+        )
     )
     sched_b = torch.optim.lr_scheduler.CosineAnnealingLR(opt_b, T_max=max(1, args.epochs_ft))
     no_improve = 0
