@@ -40,6 +40,7 @@ from src.dataset import (
     IWDDClipDataset,
     VideoRecord,
     _limit_records_balanced,
+    load_teacher_oof_chunks,
     load_video_records,
     split_records_stratified,
 )
@@ -93,6 +94,7 @@ def train_one_fold(
     train_recs: list[VideoRecord],
     ckpt_path: Path,
     device: torch.device,
+    teacher_chunks: Chunks | None = None,
 ) -> None:
     """Fine-tuning a 2 stadi (stessa ricetta di train.py) su un fold."""
     set_seed(args.seed + fold_idx)
@@ -121,6 +123,8 @@ def train_one_fold(
             cache_dir=args.cache_dir,
             seed=args.seed + fold_idx,
             pos_per_video=args.pos_per_video if is_train else 1,
+            teacher_chunks=teacher_chunks if is_train else None,
+            kd_alpha=args.kd_alpha if is_train else 0.0,
         )
 
     pin = device.type == "cuda"
@@ -344,6 +348,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--mixup-alpha", type=float, default=0.0)
     p.add_argument("--ema-decay", type=float, default=0.0)
     p.add_argument("--no-inner-val", action="store_true", help="Addestra su tutto il fold con cosine + EMA senza val interno")
+    p.add_argument("--teacher-dirs", type=Path, nargs="+", default=None, help="Cartelle CV del teacher OOF per Knowledge Distillation")
+    p.add_argument("--teacher-weights", type=float, nargs="+", default=None, help="Pesi del teacher (default uguali)")
+    p.add_argument("--kd-alpha", type=float, default=0.0, help="Peso soft-target del teacher in [0, 1] (es. 0.4)")
+    p.add_argument("--kd-temp", type=float, default=1.0, help="Temperatura sui logit del teacher (es. 1.5)")
     p.add_argument("--patience", type=int, default=5)
     p.add_argument("--num-workers", type=int, default=2)
     p.add_argument("--seed", type=int, default=config.SEED)
@@ -374,6 +382,16 @@ def main() -> None:
         f"in {args.folds} fold: {[len(f) for f in folds]} | output: {out_dir}"
     )
 
+    teacher_chunks: Chunks | None = None
+    if args.teacher_dirs and args.kd_alpha > 0.0:
+        teacher_chunks = load_teacher_oof_chunks(
+            args.teacher_dirs, args.teacher_weights, kd_temp=args.kd_temp
+        )
+        print(
+            f"[KD] Caricati soft target OOF per {len(teacher_chunks)} video da "
+            f"{[str(d) for d in args.teacher_dirs]} (alpha={args.kd_alpha}, T={args.kd_temp})"
+        )
+
     fold_ids = args.run_folds if args.run_folds is not None else list(range(args.folds))
     if not args.aggregate_only:
         for k in fold_ids:
@@ -386,7 +404,7 @@ def main() -> None:
             train_recs = [r for i, f in enumerate(folds) if i != k for r in f]
             print(f"\n=== FOLD {k}/{args.folds - 1}: train {len(train_recs)} | escluso {len(held_out)} ===")
             if not ckpt.is_file():
-                train_one_fold(args, k, train_recs, ckpt, device)
+                train_one_fold(args, k, train_recs, ckpt, device, teacher_chunks=teacher_chunks)
             chunks = score_fold(ckpt, held_out, device)
             scores.write_text(json.dumps(chunks), encoding="utf-8")
             print(f"[fold {k}] completato in {(time.perf_counter() - t0) / 60:.1f} min")

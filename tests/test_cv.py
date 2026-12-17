@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -10,7 +11,7 @@ import torch.nn as nn
 from torch.utils.data import DataLoader, TensorDataset
 
 from run_cv import make_stratified_folds
-from src.dataset import VideoRecord, _build_clip_samples
+from src.dataset import VideoRecord, _build_clip_samples, load_teacher_oof_chunks, lookup_teacher_prob
 from train import ModelEMA, _run_epoch
 
 
@@ -89,6 +90,45 @@ class TestRobustRecipe(unittest.TestCase):
         self.assertIn("loss", m)
         after = ema.module[1].weight.detach()
         self.assertFalse(torch.allclose(before, after))
+
+    def test_lookup_teacher_prob_and_load_oof_chunks(self) -> None:
+        chunks = [(0.0, 3.2, 0.2), (3.2, 6.4, 0.8)]
+        # Match esatto sul primo chunk
+        self.assertAlmostEqual(lookup_teacher_prob(chunks, 0.0, clip_sec=3.2), 0.2, places=5)
+        # Overlap 50/50 tra chunk 0 e chunk 1 -> media 0.5
+        self.assertAlmostEqual(lookup_teacher_prob(chunks, 1.6, clip_sec=3.2), 0.5, places=5)
+        # Fuori intervallo -> fallback al chunk piu' vicino (chunk 1)
+        self.assertAlmostEqual(lookup_teacher_prob(chunks, 10.0, clip_sec=3.2), 0.8, places=5)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d1 = Path(tmp) / "t1"
+            d2 = Path(tmp) / "t2"
+            d1.mkdir()
+            d2.mkdir()
+            torch.save(
+                {
+                    "vid0001": {
+                        "base_logits": torch.tensor([[1.5], [-1.5]]),
+                        "t_starts": [0.0, 3.2],
+                        "t_ends": [3.2, 6.4],
+                    }
+                },
+                d1 / "oof_features.pt",
+            )
+            torch.save(
+                {
+                    "vid0001": {
+                        "base_logits": torch.tensor([[0.0], [1.5]]),
+                        "t_starts": [0.0, 3.2],
+                        "t_ends": [3.2, 6.4],
+                    }
+                },
+                d2 / "oof_features.pt",
+            )
+            blended = load_teacher_oof_chunks([d1, d2], teacher_weights=[0.75, 0.25], kd_temp=1.5)
+            self.assertIn("vid0001", blended)
+            p0_expected = 0.75 * float(torch.sigmoid(torch.tensor(1.5 / 1.5))) + 0.25 * 0.5
+            self.assertAlmostEqual(blended["vid0001"][0][2], p0_expected, places=5)
 
 
 if __name__ == "__main__":

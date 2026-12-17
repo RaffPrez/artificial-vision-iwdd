@@ -283,7 +283,7 @@ def _load_dataloaders(
     img_size: int,
     mean: tuple[float, float, float],
     std: tuple[float, float, float],
-) -> tuple[DataLoader, DataLoader]:
+) -> tuple[DataLoader, DataLoader | None]:
     """Carica i DataLoader reali da src.dataset (o sintetici con --dry-run)."""
     if args.dry_run:
         print(f"[DRY-RUN] Uso clip sintetiche (3 x {config.CLIP_LEN} x {img_size} x {img_size}).")
@@ -300,6 +300,43 @@ def _load_dataloaders(
             "Per verificare train.py senza dataset reale, lancia con `--dry-run`."
         )
 
+    teacher_chunks = None
+    if args.teacher_dirs and args.kd_alpha > 0.0:
+        teacher_chunks = dataset_mod.load_teacher_oof_chunks(
+            args.teacher_dirs, args.teacher_weights, kd_temp=args.kd_temp
+        )
+        print(
+            f"[KD] Caricati soft target OOF per {len(teacher_chunks)} video da "
+            f"{[str(d) for d in args.teacher_dirs]} (alpha={args.kd_alpha}, T={args.kd_temp})"
+        )
+
+    if args.full_train:
+        records = dataset_mod.load_video_records(config.TRAIN_DIR)
+        if args.max_videos is not None:
+            records = dataset_mod._limit_records_balanced(records, max_videos=args.max_videos, seed=args.seed)
+        train_ds = dataset_mod.IWDDClipDataset(
+            records=records,
+            img_size=img_size,
+            mean=mean,
+            std=std,
+            is_train=True,
+            use_cache=args.use_cache,
+            cache_dir=args.cache_dir,
+            seed=args.seed,
+            pos_per_video=args.pos_per_video,
+            teacher_chunks=teacher_chunks,
+            kd_alpha=args.kd_alpha,
+        )
+        print(f"[Full-Train] Uso tutti i {len(records)} video di dataset/train/ (nessun holdout, val/ intoccato).")
+        train_loader = DataLoader(
+            train_ds,
+            batch_size=args.batch_size,
+            shuffle=True,
+            num_workers=args.num_workers,
+            pin_memory=torch.cuda.is_available(),
+        )
+        return train_loader, None
+
     return dataset_mod.build_dataloaders(
         batch_size=args.batch_size,
         img_size=img_size,
@@ -312,6 +349,8 @@ def _load_dataloaders(
         max_videos=args.max_videos,
         cache_dir=args.cache_dir,
         pos_per_video=args.pos_per_video,
+        teacher_chunks=teacher_chunks,
+        kd_alpha=args.kd_alpha,
     )
 
 
@@ -337,6 +376,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--pos-per-video", type=int, default=1, help="Clip positive campionate per video positivo in train (es. 2 per bilanciare)")
     parser.add_argument("--mixup-alpha", type=float, default=0.0, help="Beta alpha per Video MixUp in Stage B (0=off, es. 0.2)")
     parser.add_argument("--ema-decay", type=float, default=0.0, help="Decay EMA dei pesi in Stage B (0=off, es. 0.97)")
+    parser.add_argument("--teacher-dirs", type=Path, nargs="+", default=None, help="Cartelle CV del teacher OOF per Knowledge Distillation")
+    parser.add_argument("--teacher-weights", type=float, nargs="+", default=None, help="Pesi del teacher (default uguali)")
+    parser.add_argument("--kd-alpha", type=float, default=0.0, help="Peso soft-target del teacher in [0, 1] (es. 0.4)")
+    parser.add_argument("--kd-temp", type=float, default=1.0, help="Temperatura sui logit del teacher (es. 1.5)")
+    parser.add_argument("--full-train", action="store_true", help="Addestra su 100% di dataset/train/ (400 video, val_loader=None)")
     parser.add_argument("--s3d-weights", type=Path, default=config.WEIGHTS_DIR / "s3d_v2.pt", help="Checkpoint s3d v2 per dual_s3d_r2p1d")
     parser.add_argument("--r2p1d-weights", type=Path, default=config.WEIGHTS_DIR / "r2plus1d_v2.pt", help="Checkpoint r2plus1d v2 per dual_s3d_r2p1d")
     parser.add_argument("--fusion-dim", type=int, default=128, help="Dimensione latente della testa di fusione (dual_s3d_r2p1d)")
@@ -436,8 +480,8 @@ def main() -> None:
             use_amp=use_amp,
             patience=args.patience if head_only else 0,
             label_smoothing=args.label_smoothing,
-            eval_init=is_dual_fusion,
-            on_best=_save_best,
+            eval_init=is_dual_fusion and (val_loader is not None),
+            on_best=(_save_best if (val_loader is not None or head_only) else None),
         )
 
     # Stadio B: fine-tuning selettivo blocchi profondi + testa

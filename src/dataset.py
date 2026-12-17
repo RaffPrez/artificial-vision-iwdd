@@ -309,6 +309,96 @@ def _build_clip_samples(
     return samples
 
 
+def lookup_teacher_prob(
+    chunks: Sequence[tuple[float, float, float]],
+    t_start: float,
+    clip_sec: float = config.CLIP_SEC,
+) -> float:
+    """Restituisce la probabilita' OOF del teacher per una clip [t_start, t_start + clip_sec]."""
+    if not chunks:
+        return 0.5
+    c0 = float(t_start)
+    c1 = c0 + float(clip_sec)
+    tot_ov = 0.0
+    weighted_sum = 0.0
+    for ts, te, prob in chunks:
+        ov = max(0.0, min(c1, float(te)) - max(c0, float(ts)))
+        if ov > 0.0:
+            tot_ov += ov
+            weighted_sum += ov * float(prob)
+    if tot_ov > 1e-6:
+        return float(weighted_sum / tot_ov)
+
+    mid = 0.5 * (c0 + c1)
+    best = min(chunks, key=lambda c: abs(0.5 * (float(c[0]) + float(c[1])) - mid))
+    return float(best[2])
+
+
+def load_teacher_oof_chunks(
+    teacher_dirs: Sequence[Path | str],
+    teacher_weights: Sequence[float] | None = None,
+    kd_temp: float = 1.0,
+) -> dict[str, list[tuple[float, float, float]]]:
+    """Carica e combina le probabilita' OOF da una o piu' cartelle CV (zero leakage)."""
+    dirs = [Path(d) for d in teacher_dirs]
+    if not dirs:
+        raise ValueError("Almeno una cartella teacher richiesta in --teacher-dirs.")
+    if teacher_weights is not None and len(teacher_weights) != len(dirs):
+        raise ValueError(
+            f"--teacher-weights ({len(teacher_weights)}) deve avere la stessa lunghezza di --teacher-dirs ({len(dirs)})."
+        )
+
+    raw_w = [float(w) for w in teacher_weights] if teacher_weights is not None else [1.0] * len(dirs)
+    tot_w = sum(raw_w) or 1.0
+    norm_w = [w / tot_w for w in raw_w]
+    temp = max(1e-3, float(kd_temp))
+
+    per_teacher: list[dict[str, list[tuple[float, float, float]]]] = []
+    for d in dirs:
+        feat_file = d / "oof_features.pt"
+        t_map: dict[str, list[tuple[float, float, float]]] = {}
+        if feat_file.is_file():
+            feat_data = torch.load(feat_file, map_location="cpu", weights_only=False)
+            for stem, item in feat_data.items():
+                logits = item["base_logits"].reshape(-1).float()
+                probs = torch.sigmoid(logits / temp).tolist()
+                t_map[stem] = [
+                    (float(ts), float(te), float(p))
+                    for ts, te, p in zip(item["t_starts"], item["t_ends"], probs)
+                ]
+        else:
+            fold_jsons = sorted(d.glob("oof_fold*.json"))
+            if not fold_jsons:
+                raise FileNotFoundError(
+                    f"Nessun 'oof_features.pt' o 'oof_fold*.json' trovato in {d}."
+                )
+            for fj in fold_jsons:
+                data = json.loads(fj.read_text(encoding="utf-8"))
+                for stem, ch in data.items():
+                    if abs(temp - 1.0) > 1e-6 and ch:
+                        p_t = torch.tensor([float(c[2]) for c in ch], dtype=torch.float32).clamp(1e-5, 1.0 - 1e-5)
+                        logits = torch.log(p_t / (1.0 - p_t))
+                        probs = torch.sigmoid(logits / temp).tolist()
+                        t_map[stem] = [
+                            (float(c[0]), float(c[1]), float(p)) for c, p in zip(ch, probs)
+                        ]
+                    else:
+                        t_map[stem] = [(float(c[0]), float(c[1]), float(c[2])) for c in ch]
+        per_teacher.append(t_map)
+
+    common_stems = sorted(set.intersection(*(set(m.keys()) for m in per_teacher)))
+    blended: dict[str, list[tuple[float, float, float]]] = {}
+    for stem in common_stems:
+        n = min(len(m[stem]) for m in per_teacher)
+        out_chunks: list[tuple[float, float, float]] = []
+        ref = per_teacher[0][stem]
+        for i in range(n):
+            p_mix = sum(w * m[stem][i][2] for w, m in zip(norm_w, per_teacher))
+            out_chunks.append((ref[i][0], ref[i][1], float(p_mix)))
+        blended[stem] = out_chunks
+    return blended
+
+
 class IWDDClipDataset(Dataset):
     """Dataset PyTorch per clip 16xHxW da MIVIA-IWDD-500 (solo lettura)."""
 
@@ -325,6 +415,8 @@ class IWDDClipDataset(Dataset):
         cache_dir: Path | None = None,
         seed: int = config.SEED,
         pos_per_video: int = 1,
+        teacher_chunks: dict[str, list[tuple[float, float, float]]] | None = None,
+        kd_alpha: float = 0.0,
     ) -> None:
         self.samples = _build_clip_samples(
             records,
@@ -337,6 +429,8 @@ class IWDDClipDataset(Dataset):
         self.target_fps = float(target_fps)
         self.is_train = is_train
         self.rng = random.Random(seed)
+        self.teacher_chunks = teacher_chunks
+        self.kd_alpha = float(kd_alpha)
 
         self.mean = torch.tensor(mean, dtype=torch.float32).view(3, 1, 1, 1)
         self.std = torch.tensor(std, dtype=torch.float32).view(3, 1, 1, 1)
@@ -419,7 +513,20 @@ class IWDDClipDataset(Dataset):
         # (T, 3, H, W) -> (3, T, H, W) e normalizzazione Kinetics-400
         clip_cthw = clip_01.permute(1, 0, 2, 3).contiguous()
         clip_norm = (clip_cthw - self.mean) / self.std
-        label_t = torch.tensor(sample.label, dtype=torch.float32)
+        target_val = float(sample.label)
+        if (
+            self.is_train
+            and self.teacher_chunks is not None
+            and self.kd_alpha > 0.0
+            and sample.record.stem in self.teacher_chunks
+        ):
+            p_teacher = lookup_teacher_prob(
+                self.teacher_chunks[sample.record.stem],
+                t_start,
+                clip_sec=self.clip_len / self.target_fps,
+            )
+            target_val = (1.0 - self.kd_alpha) * target_val + self.kd_alpha * p_teacher
+        label_t = torch.tensor(target_val, dtype=torch.float32)
         return clip_norm, label_t
 
 
@@ -453,6 +560,8 @@ def build_dataloaders(
     max_videos: int | None = None,
     cache_dir: Path | None = None,
     pos_per_video: int = 1,
+    teacher_chunks: dict[str, list[tuple[float, float, float]]] | None = None,
+    kd_alpha: float = 0.0,
 ) -> tuple[DataLoader, DataLoader]:
     """Costruisce train_loader e val_loader dallo split interno di dataset/train/."""
     records = load_video_records(config.TRAIN_DIR)
@@ -470,6 +579,8 @@ def build_dataloaders(
         cache_dir=cache_dir,
         seed=seed,
         pos_per_video=pos_per_video,
+        teacher_chunks=teacher_chunks,
+        kd_alpha=kd_alpha,
     )
     val_ds = IWDDClipDataset(
         records=val_recs,
