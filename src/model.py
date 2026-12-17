@@ -1,6 +1,6 @@
 """Factory modelli di Action Recognition, fine-tuning a 2 stadi e checkpoint offline.
 
-Supporta: r2plus1d_18, s3d, mc3_18, r3d_18, mvit_v2_s, dual_s3d_r2p1d (torchvision.models.video).
+Supporta: r2plus1d_18, s3d, mc3_18, r3d_18, mvit_v2_s, swin3d_t, swin3d_s, swin3d_b, dual_s3d_r2p1d (torchvision.models.video).
 """
 
 from __future__ import annotations
@@ -20,6 +20,8 @@ KINETICS_MEAN = (0.43216, 0.394666, 0.37645)
 KINETICS_STD = (0.22803, 0.22145, 0.216989)
 MVIT_MEAN = (0.45, 0.45, 0.45)
 MVIT_STD = (0.225, 0.225, 0.225)
+SWIN3D_MEAN = (0.485, 0.456, 0.406)
+SWIN3D_STD = (0.229, 0.224, 0.225)
 
 
 @dataclass(frozen=True)
@@ -80,6 +82,33 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         mean=MVIT_MEAN,
         std=MVIT_STD,
         family="mvit",
+    ),
+    "swin3d_t": ModelSpec(
+        builder=tv_video.swin3d_t,
+        weights=tv_video.Swin3D_T_Weights.KINETICS400_V1,
+        head_attr="head",
+        img_size=224,
+        mean=SWIN3D_MEAN,
+        std=SWIN3D_STD,
+        family="swin3d",
+    ),
+    "swin3d_s": ModelSpec(
+        builder=tv_video.swin3d_s,
+        weights=tv_video.Swin3D_S_Weights.KINETICS400_V1,
+        head_attr="head",
+        img_size=224,
+        mean=SWIN3D_MEAN,
+        std=SWIN3D_STD,
+        family="swin3d",
+    ),
+    "swin3d_b": ModelSpec(
+        builder=tv_video.swin3d_b,
+        weights=tv_video.Swin3D_B_Weights.KINETICS400_IMAGENET22K_V1,
+        head_attr="head",
+        img_size=224,
+        mean=SWIN3D_MEAN,
+        std=SWIN3D_STD,
+        family="swin3d",
     ),
     "dual_s3d_r2p1d": ModelSpec(
         builder=None,  # costruito tramite DualS3DR2Plus1DFusion
@@ -351,6 +380,12 @@ def _replace_head(model: nn.Module, spec: ModelSpec, num_classes: int, dropout: 
             nn.Dropout(p=dropout, inplace=True),
             nn.Linear(in_features, num_classes),
         )
+    elif spec.family == "swin3d":
+        in_features = model.head.in_features
+        model.head = nn.Sequential(
+            nn.Dropout(p=dropout),
+            nn.Linear(in_features, num_classes),
+        )
     else:
         raise ValueError(f"Famiglia modello non gestita: {spec.family}")
 
@@ -362,7 +397,7 @@ def get_feature_dim(model: nn.Module, model_name: str) -> int:
         return int(model.classifier[1].in_channels)
     if spec.family == "video_resnet":
         return int(model.fc[1].in_features)
-    if spec.family == "mvit":
+    if spec.family in ("mvit", "swin3d"):
         return int(model.head[1].in_features)
     raise ValueError(f"Estrazione feature non supportata per la famiglia '{spec.family}'.")
 
@@ -382,7 +417,7 @@ def extract_features_and_logit(
         feat = model.avgpool(h).flatten(1)
         logit = model.fc(feat)
         return feat, logit
-    if spec.family == "mvit":
+    if spec.family in ("mvit", "swin3d"):
         captured: list[torch.Tensor] = []
 
         def _hook(_mod: nn.Module, inputs: tuple[torch.Tensor, ...], _out: torch.Tensor) -> None:
@@ -394,7 +429,7 @@ def extract_features_and_logit(
         finally:
             handle.remove()
         if not captured:
-            raise RuntimeError("Hook su model.head non attivato durante il forward MViT.")
+            raise RuntimeError(f"Hook su model.head non attivato durante il forward {spec.family}.")
         return captured[0], logit
     raise ValueError(f"Estrazione feature non supportata per la famiglia '{spec.family}'.")
 
@@ -468,6 +503,12 @@ def set_trainable_stage(model: nn.Module, model_name: str, stage: str) -> None:
     elif spec.family == "mvit":
         n_blocks = len(model.blocks)
         for block in model.blocks[n_blocks // 2 :]:
+            _set_module_grad(block, True)
+        if hasattr(model, "norm"):
+            _set_module_grad(model.norm, True)
+    elif spec.family == "swin3d":
+        # Congela patch_embed e stage 1..3 (~69% params); sblocca PatchMerging finale + stage 4 + norm + head
+        for block in model.features[5:]:
             _set_module_grad(block, True)
         if hasattr(model, "norm"):
             _set_module_grad(model.norm, True)
