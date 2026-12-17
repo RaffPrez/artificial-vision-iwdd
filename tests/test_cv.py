@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,6 +11,7 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, TensorDataset
 
+from eval_oof_pair import load_oof_json_chunks
 from run_cv import make_stratified_folds
 from src.dataset import VideoRecord, _build_clip_samples, load_teacher_oof_chunks, lookup_teacher_prob
 from train import ModelEMA, _run_epoch
@@ -148,6 +150,22 @@ class TestRobustRecipe(unittest.TestCase):
             self.assertIn("vid0001", blended)
             p0_expected = 0.75 * float(torch.sigmoid(torch.tensor(1.5 / 1.5))) + 0.25 * 0.5
             self.assertAlmostEqual(blended["vid0001"][0][2], p0_expected, places=5)
+
+    def test_load_oof_json_chunks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cv_dir = Path(tmp)
+            (cv_dir / "oof_fold0.json").write_text(
+                json.dumps({"vid0001": [[0.0, 3.2, 0.25], [3.2, 6.4, 0.75]]}),
+                encoding="utf-8",
+            )
+            (cv_dir / "oof_fold1.json").write_text(
+                json.dumps({"vid0002": [[0.0, 3.2, 0.60]]}),
+                encoding="utf-8",
+            )
+            chunks, fold_of = load_oof_json_chunks(cv_dir, folds=2)
+            self.assertEqual(set(chunks), {"vid0001", "vid0002"})
+            self.assertEqual(fold_of, {"vid0001": 0, "vid0002": 1})
+            self.assertEqual(chunks["vid0001"][1], (3.2, 6.4, 0.75))
 
 
 if __name__ == "__main__":

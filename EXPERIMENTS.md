@@ -37,7 +37,7 @@ Regola: ogni esperimento riporta le metriche ufficiali prodotte da `eval.py --st
 - **Costo:** ensemble `44.6 ms`/chunk su T4 → carico `11%` a stride 0.4 (tempo reale ok), VRAM `0.267 GiB`.
 - **Conclusione:** con questi modelli i chunk sovrapposti **riducono il Delay** ma **non migliorano l'F1** su val (piu' occasioni di scatto precoce/falso allarme): si mantengono i **chunk sequenziali**. Lo script resta utile per ripetere il confronto con modelli nuovi (es. MViT, ensemble E07): basta cambiare `--weights`.
 
-### Cross-validation 5-fold su `train/` (400 video, `val/` intoccato) — E10 / E11
+### Cross-validation 5-fold su `train/` (400 video, `val/` intoccato) — E10 / E11 / E12
 
 | Run | Architettura / Metodo | OOF F1 `@0.50` | Picco OOF | P / R (`@0.50`) | Early / FA / Missed | Media per fold ± std | Note |
 |---|---|---:|---:|---:|---:|---:|---|
@@ -47,4 +47,6 @@ Regola: ogni esperimento riporta le metriche ufficiali prodotte da `eval.py --st
 | E10b-gru | `CausalTemporalHead` GRU (5-fold CV OOF) | `s3d` 0.6178 / `r2p1d` 0.5746 | — | — | — | — | `s3d` cala vs picco `0.6378`; `r2p1d` va in overfit |
 | E10b-scalar | `ScalarCausalCalibrator` (6 parametri) | `s3d` 0.6131 / `r2p1d` 0.5886 | — | — | — | — | Scartata: apprende `w_first=-0.70`, penalizzando gli onset nei primi secondi |
 | E11-teacher-oof | Teacher OOF 50/50 (`s3d_v3_ema + r2plus1d_v3_ema`) | — | **0.6649 (`@0.55`)** | — | 28 / 20 / 47 (`@0.55`) | — | Riferimento OOF per distillazione |
-| E11-r2p1d-kd-cv | `r2plus1d_v3_kd` (distillazione OOF) | **0.6346** | **0.6412 (`@0.40`)** | 0.732 / 0.560 | — / **14** / — | 0.633 ± 0.051 | Miglior modello singolo OOF finora |
+| E11-r2p1d-kd-cv | `r2plus1d_v3_kd` (distillazione OOF) | **0.6346** | **0.6412 (`@0.40`)** | 0.732 / 0.560 | — / **14** / — | 0.633 ± 0.051 | Miglior CNN singolo OOF |
+| E12-videomae-ssv2 | `videomae_base_ssv2_v3` (86M, SSv2) | **0.6351** | **0.6596 (`@0.45`)** | 0.717 / 0.570 | **15** / 26 / 67 | 0.632 ± 0.060 | **Nuovo miglior modello singolo OOF** (`IC 95% [0.571, 0.692]`, Fold 0 `0.737`) |
+| E12-videomae-large-f0 | `videomae_large_k400_v3` (304M, K400) | 0.6364 (F0) | 0.6765 (`@0.45`, F0) | 0.808 / 0.525 (F0) | 2 / 1 / 15 (F0) | — | Solo Fold 0: scartato rispetto a `videomae_base_ssv2` (`0.7368` su Fold 0) |
