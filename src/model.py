@@ -355,6 +355,50 @@ def _replace_head(model: nn.Module, spec: ModelSpec, num_classes: int, dropout: 
         raise ValueError(f"Famiglia modello non gestita: {spec.family}")
 
 
+def get_feature_dim(model: nn.Module, model_name: str) -> int:
+    """Restituisce la dimensione del vettore di feature prima della testa classificatrice."""
+    spec = get_model_spec(model_name)
+    if spec.family == "s3d":
+        return int(model.classifier[1].in_channels)
+    if spec.family == "video_resnet":
+        return int(model.fc[1].in_features)
+    if spec.family == "mvit":
+        return int(model.head[1].in_features)
+    raise ValueError(f"Estrazione feature non supportata per la famiglia '{spec.family}'.")
+
+
+def extract_features_and_logit(
+    model: nn.Module, model_name: str, x: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Estrae (feat, logit) con match numerico rispetto a model(x) in eval()."""
+    spec = get_model_spec(model_name)
+    if spec.family == "s3d":
+        feat_map = model.avgpool(model.features(x))
+        feat = feat_map.mean(dim=(2, 3, 4))
+        logit = model.classifier(feat_map).mean(dim=(2, 3, 4))
+        return feat, logit
+    if spec.family == "video_resnet":
+        h = model.layer4(model.layer3(model.layer2(model.layer1(model.stem(x)))))
+        feat = model.avgpool(h).flatten(1)
+        logit = model.fc(feat)
+        return feat, logit
+    if spec.family == "mvit":
+        captured: list[torch.Tensor] = []
+
+        def _hook(_mod: nn.Module, inputs: tuple[torch.Tensor, ...], _out: torch.Tensor) -> None:
+            captured.append(inputs[0])
+
+        handle = model.head.register_forward_hook(_hook)
+        try:
+            logit = model(x)
+        finally:
+            handle.remove()
+        if not captured:
+            raise RuntimeError("Hook su model.head non attivato durante il forward MViT.")
+        return captured[0], logit
+    raise ValueError(f"Estrazione feature non supportata per la famiglia '{spec.family}'.")
+
+
 def build_action_model(
     name: str = "r2plus1d_18",
     pretrained: bool = True,
@@ -492,9 +536,10 @@ def save_checkpoint(
     """Salva un checkpoint autonomo (state_dict + config) caricabile offline."""
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    spec = get_model_spec(model_name)
+    effective_name = str(getattr(model, "backbone_name", model_name))
+    spec = get_model_spec(effective_name)
     payload: dict[str, Any] = {
-        "model_name": model_name,
+        "model_name": effective_name,
         "num_classes": num_classes,
         "dropout": dropout,
         "img_size": spec.img_size,
@@ -503,6 +548,9 @@ def save_checkpoint(
         "config": _sanitize_for_checkpoint(config_dict or {}),
         "state_dict": model.state_dict(),
     }
+    if hasattr(model, "backbone") and hasattr(model, "temporal_head") and hasattr(model, "temporal_cfg"):
+        payload["base_model_name"] = effective_name
+        payload["temporal_head_cfg"] = _sanitize_for_checkpoint(model.temporal_cfg)
     if isinstance(model, DualS3DR2Plus1DFusion):
         payload["fusion_dim"] = model.fusion_dim
         payload["branch_dropout"] = model.branch_dropout
@@ -524,14 +572,33 @@ def load_checkpoint(
     fusion_dim = int(ckpt.get("fusion_dim", 128))
     branch_dropout = float(ckpt.get("branch_dropout", 0.2))
 
-    model = build_action_model(
-        name=model_name,
-        pretrained=False,
-        num_classes=num_classes,
-        dropout=dropout,
-        fusion_dim=fusion_dim,
-        branch_dropout=branch_dropout,
-    )
+    if "temporal_head_cfg" in ckpt:
+        from src.temporal_head import CausalTemporalActionModel, CausalTemporalHead
+
+        backbone_name = str(ckpt.get("base_model_name", model_name))
+        backbone = build_action_model(
+            name=backbone_name,
+            pretrained=False,
+            num_classes=num_classes,
+            dropout=dropout,
+        )
+        t_cfg = dict(ckpt["temporal_head_cfg"])
+        head = CausalTemporalHead(**t_cfg)
+        model = CausalTemporalActionModel(
+            backbone=backbone,
+            backbone_name=backbone_name,
+            temporal_head=head,
+            temporal_cfg=t_cfg,
+        )
+    else:
+        model = build_action_model(
+            name=model_name,
+            pretrained=False,
+            num_classes=num_classes,
+            dropout=dropout,
+            fusion_dim=fusion_dim,
+            branch_dropout=branch_dropout,
+        )
     model.load_state_dict(ckpt["state_dict"])
     model.to(device)
     model.eval()

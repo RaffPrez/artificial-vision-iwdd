@@ -84,7 +84,10 @@ def _predict_chunk_prob(
     x = _clip_to_tensor(frames_rgb, mean_t, std_t, device)
     use_amp = device.type == "cuda"
     with torch.inference_mode(), torch.amp.autocast(device_type=device.type, enabled=use_amp):
-        logit = model(x)
+        if hasattr(model, "forward_stream_chunk"):
+            logit = model.forward_stream_chunk(x)
+        else:
+            logit = model(x)
         prob = torch.sigmoid(logit).reshape(-1)[0].item()
     return float(prob)
 
@@ -158,6 +161,10 @@ def analyze_video_streaming(
                 1.0,
             )
         )
+
+    for m, _, _, _, _ in specs:
+        if hasattr(m, "reset_stream"):
+            m.reset_stream()
 
     unique_sizes = sorted({sz for _, sz, _, _, _ in specs}) or [config.IMG_SIZE]
     frame_buffers: dict[int, deque[np.ndarray]] = {
