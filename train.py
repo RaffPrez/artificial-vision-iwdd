@@ -95,19 +95,27 @@ def _run_epoch(
     label_smoothing: float = 0.0,
     mixup_alpha: float = 0.0,
     ema: ModelEMA | None = None,
+    grad_accum: int = 1,
 ) -> dict[str, float]:
     """Esegue un'epoca di training (se optimizer != None) o di validazione."""
     is_train = optimizer is not None
     model.train(is_train)
+    grad_accum = max(1, int(grad_accum))
 
     total_loss = 0.0
     total_samples = 0
     all_logits: list[torch.Tensor] = []
     all_targets: list[torch.Tensor] = []
 
+    n_batches = len(loader)
+    rem = n_batches % grad_accum
+    if is_train:
+        assert optimizer is not None
+        optimizer.zero_grad(set_to_none=True)
+
     context = torch.enable_grad() if is_train else torch.inference_mode()
     with context:
-        for clips, labels in loader:
+        for step_idx, (clips, labels) in enumerate(loader, 1):
             clips = clips.to(device, non_blocking=(device.type == "cuda"))
             targets = labels.float().view(-1, 1).to(device, non_blocking=(device.type == "cuda"))
             if is_train and label_smoothing > 0.0:
@@ -121,27 +129,33 @@ def _run_epoch(
                 clips = lam * clips + (1.0 - lam) * clips[perm]
                 loss_targets = lam * loss_targets + (1.0 - lam) * loss_targets[perm]
 
-            if is_train:
-                optimizer.zero_grad(set_to_none=True)
-
             with torch.amp.autocast(device_type=device.type, enabled=use_amp):
                 logits = model(clips)
                 loss = criterion(logits, loss_targets)
 
             if is_train:
                 assert optimizer is not None
+                denom = rem if (rem != 0 and step_idx > n_batches - rem) else grad_accum
+                is_step = (step_idx % grad_accum == 0) or (step_idx == n_batches)
+                scaled_loss = loss / denom
                 if scaler is not None and use_amp:
-                    scaler.scale(loss).backward()
-                    scaler.unscale_(optimizer)
-                    nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
-                    scaler.step(optimizer)
-                    scaler.update()
+                    scaler.scale(scaled_loss).backward()
+                    if is_step:
+                        scaler.unscale_(optimizer)
+                        nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+                        scaler.step(optimizer)
+                        scaler.update()
+                        optimizer.zero_grad(set_to_none=True)
+                        if ema is not None:
+                            ema.update(model)
                 else:
-                    loss.backward()
-                    nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
-                    optimizer.step()
-                if ema is not None:
-                    ema.update(model)
+                    scaled_loss.backward()
+                    if is_step:
+                        nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+                        optimizer.step()
+                        optimizer.zero_grad(set_to_none=True)
+                        if ema is not None:
+                            ema.update(model)
 
             batch_size = targets.size(0)
             total_loss += float(loss.item()) * batch_size
@@ -172,6 +186,7 @@ def _run_stage(
     on_best: Callable[[dict[str, float]], None] | None = None,
     mixup_alpha: float = 0.0,
     ema_decay: float = 0.0,
+    grad_accum: int = 1,
 ) -> tuple[dict[str, torch.Tensor], dict[str, float]]:
     """Esegue piu' epoche per uno stadio salvando i pesi migliori (o finali EMA se val_loader=None)."""
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp) if device.type == "cuda" else None
@@ -207,6 +222,7 @@ def _run_stage(
             label_smoothing=label_smoothing,
             mixup_alpha=mixup_alpha,
             ema=ema,
+            grad_accum=grad_accum,
         )
         last_train_m = train_m
         if scheduler is not None:
@@ -365,6 +381,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--model", default="r2plus1d_18", choices=sorted(MODEL_REGISTRY))
     parser.add_argument("--img-size", type=int, default=None, help="Override lato frame (112/224)")
     parser.add_argument("--batch-size", type=int, default=16)
+    parser.add_argument("--grad-accum", type=int, default=1, help="Gradient accumulation steps (es. 2 con batch-size 8)")
     parser.add_argument("--epochs-head", type=int, default=4, help="Epoche Stadio A (solo testa)")
     parser.add_argument("--epochs-ft", type=int, default=15, help="Epoche Stadio B (fine-tuning)")
     parser.add_argument("--head-lr", type=float, default=1e-3, help="LR testa Stadio A")
@@ -482,6 +499,7 @@ def main() -> None:
             label_smoothing=args.label_smoothing,
             eval_init=is_dual_fusion and (val_loader is not None),
             on_best=(_save_best if (val_loader is not None or head_only) else None),
+            grad_accum=args.grad_accum,
         )
 
     # Stadio B: fine-tuning selettivo blocchi profondi + testa
@@ -514,6 +532,7 @@ def main() -> None:
             on_best=_save_best,
             mixup_alpha=args.mixup_alpha,
             ema_decay=args.ema_decay,
+            grad_accum=args.grad_accum,
         )
 
     saved = save_checkpoint(

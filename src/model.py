@@ -1,6 +1,7 @@
 """Factory modelli di Action Recognition, fine-tuning a 2 stadi e checkpoint offline.
 
-Supporta: r2plus1d_18, s3d, mc3_18, r3d_18, mvit_v2_s, dual_s3d_r2p1d (torchvision.models.video).
+Supporta: r2plus1d_18, s3d, mc3_18, r3d_18, mvit_v2_s, dual_s3d_r2p1d,
+videomae_large_k400, videomae_base_ssv2.
 """
 
 from __future__ import annotations
@@ -20,6 +21,8 @@ KINETICS_MEAN = (0.43216, 0.394666, 0.37645)
 KINETICS_STD = (0.22803, 0.22145, 0.216989)
 MVIT_MEAN = (0.45, 0.45, 0.45)
 MVIT_STD = (0.225, 0.225, 0.225)
+IMAGENET_MEAN = (0.485, 0.456, 0.406)
+IMAGENET_STD = (0.229, 0.224, 0.225)
 
 
 @dataclass(frozen=True)
@@ -33,6 +36,7 @@ class ModelSpec:
     mean: tuple[float, float, float]
     std: tuple[float, float, float]
     family: str
+    hf_repo: str | None = None
 
 
 MODEL_REGISTRY: dict[str, ModelSpec] = {
@@ -89,6 +93,26 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         mean=KINETICS_MEAN,
         std=KINETICS_STD,
         family="dual_fusion",
+    ),
+    "videomae_large_k400": ModelSpec(
+        builder=None,
+        weights=None,
+        head_attr="head",
+        img_size=224,
+        mean=IMAGENET_MEAN,
+        std=IMAGENET_STD,
+        family="videomae",
+        hf_repo="MCG-NJU/videomae-large-finetuned-kinetics",
+    ),
+    "videomae_base_ssv2": ModelSpec(
+        builder=None,
+        weights=None,
+        head_attr="head",
+        img_size=224,
+        mean=IMAGENET_MEAN,
+        std=IMAGENET_STD,
+        family="videomae",
+        hf_repo="MCG-NJU/videomae-base-finetuned-ssv2",
     ),
 }
 
@@ -322,6 +346,114 @@ def load_dual_fusion_backbones(
     model.r2p1d.load_state_dict(r2p_ckpt["state_dict"])
 
 
+def _default_videomae_config_dict(model_name: str) -> dict[str, Any]:
+    """Configurazione di fallback offline per VideoMAE Base/Large (16x224x224)."""
+    is_base = "base" in model_name.lower()
+    return {
+        "image_size": 224,
+        "patch_size": 16,
+        "num_channels": 3,
+        "num_frames": 16,
+        "tubelet_size": 2,
+        "hidden_size": 768 if is_base else 1024,
+        "num_hidden_layers": 12 if is_base else 24,
+        "num_attention_heads": 12 if is_base else 16,
+        "intermediate_size": 3072 if is_base else 4096,
+        "use_mean_pooling": True,
+    }
+
+
+def _set_videomae_grad_checkpointing(model: nn.Module, enabled: bool) -> None:
+    """Abilita/disabilita gradient checkpointing non-reentrant su VideoMAE (safe con blocchi parzialmente congelati)."""
+    enc = getattr(model, "videomae", None)
+    if enc is None:
+        return
+    if enabled and hasattr(enc, "gradient_checkpointing_enable"):
+        try:
+            enc.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        except TypeError:
+            enc.gradient_checkpointing_enable()
+    elif (not enabled) and hasattr(enc, "gradient_checkpointing_disable"):
+        enc.gradient_checkpointing_disable()
+
+
+class VideoMAEActionModel(nn.Module):
+    """Wrapper per VideoMAE (HuggingFace) compatibile con la pipeline 5D (B, 3, T, H, W) e checkpoint offline."""
+
+    def __init__(
+        self,
+        model_name: str,
+        hf_repo: str | None,
+        pretrained: bool = True,
+        num_classes: int = 1,
+        dropout: float = 0.3,
+        hf_config: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__()
+        try:
+            from transformers import VideoMAEConfig, VideoMAEForVideoClassification, VideoMAEModel
+        except ImportError as exc:
+            raise ImportError(
+                "Pacchetto `transformers` mancante. Installalo con: pip install transformers"
+            ) from exc
+
+        self.model_name = model_name
+        self.hf_repo = hf_repo
+
+        if pretrained:
+            if not hf_repo:
+                raise ValueError(f"hf_repo mancante per il modello pretrained '{model_name}'.")
+            hf_cls = VideoMAEForVideoClassification.from_pretrained(hf_repo)
+            self.videomae = hf_cls.videomae
+            fc_norm = getattr(hf_cls, "fc_norm", None)
+            self.fc_norm: nn.Module = fc_norm if fc_norm is not None else nn.Identity()
+        else:
+            cfg_dict = dict(hf_config) if hf_config is not None else _default_videomae_config_dict(model_name)
+            cfg = VideoMAEConfig.from_dict(cfg_dict)
+            self.videomae = VideoMAEModel(cfg)
+            eps = float(getattr(cfg, "layer_norm_eps", 1e-12))
+            self.fc_norm = (
+                nn.LayerNorm(cfg.hidden_size, eps=eps)
+                if getattr(cfg, "use_mean_pooling", True)
+                else nn.Identity()
+            )
+
+        self.hidden_size = int(self.videomae.config.hidden_size)
+        self.head = nn.Sequential(
+            nn.Dropout(p=dropout),
+            nn.Linear(self.hidden_size, num_classes),
+        )
+
+    def train(self, mode: bool = True) -> "VideoMAEActionModel":
+        """Mantiene in eval() embeddings e blocchi encoder congelati."""
+        super().train(mode)
+        if mode:
+            _freeze_eval_if_no_grad(self.videomae)
+            if hasattr(self.videomae, "embeddings"):
+                _freeze_eval_if_no_grad(self.videomae.embeddings)
+            encoder = getattr(self.videomae, "encoder", None)
+            layers = getattr(encoder, "layer", None)
+            if layers is not None:
+                for block in layers:
+                    _freeze_eval_if_no_grad(block)
+        return self
+
+    def extract_features(self, x: torch.Tensor) -> torch.Tensor:
+        """Estrae il vettore di feature (B, hidden_size) da tensore (B, 3, T, H, W)."""
+        pixel_values = x.permute(0, 2, 1, 3, 4).contiguous()
+        enc_grad = torch.is_grad_enabled() and (
+            x.requires_grad or any(p.requires_grad for p in self.videomae.parameters())
+        )
+        with torch.set_grad_enabled(enc_grad):
+            outputs = self.videomae(pixel_values=pixel_values)
+        seq = outputs.last_hidden_state
+        pooled = seq.mean(dim=1)
+        return self.fc_norm(pooled)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.head(self.extract_features(x))
+
+
 def get_model_spec(name: str) -> ModelSpec:
     """Restituisce le specifiche di default (input size, mean, std) per il modello."""
     if name not in MODEL_REGISTRY:
@@ -364,6 +496,8 @@ def get_feature_dim(model: nn.Module, model_name: str) -> int:
         return int(model.fc[1].in_features)
     if spec.family == "mvit":
         return int(model.head[1].in_features)
+    if spec.family == "videomae":
+        return int(model.head[1].in_features)
     raise ValueError(f"Estrazione feature non supportata per la famiglia '{spec.family}'.")
 
 
@@ -396,6 +530,9 @@ def extract_features_and_logit(
         if not captured:
             raise RuntimeError("Hook su model.head non attivato durante il forward MViT.")
         return captured[0], logit
+    if spec.family == "videomae":
+        feat = model.extract_features(x)
+        return feat, model.head(feat)
     raise ValueError(f"Estrazione feature non supportata per la famiglia '{spec.family}'.")
 
 
@@ -407,6 +544,7 @@ def build_action_model(
     fusion_dim: int = 128,
     branch_dropout: float = 0.2,
     init_s3d_weight: float = 0.6,
+    hf_config: dict[str, Any] | None = None,
 ) -> nn.Module:
     """Costruisce il modello di Action Recognition con testa Dropout + Linear/Conv3d.
 
@@ -422,6 +560,15 @@ def build_action_model(
             fusion_dim=fusion_dim,
             branch_dropout=branch_dropout,
             init_s3d_weight=init_s3d_weight,
+        )
+    if spec.family == "videomae":
+        return VideoMAEActionModel(
+            model_name=name,
+            hf_repo=spec.hf_repo,
+            pretrained=pretrained,
+            num_classes=num_classes,
+            dropout=dropout,
+            hf_config=hf_config,
         )
     weights = spec.weights if pretrained else None
     model = spec.builder(weights=weights)
@@ -446,6 +593,8 @@ def set_trainable_stage(model: nn.Module, model_name: str, stage: str) -> None:
     spec = get_model_spec(model_name)
     if stage == "all":
         _set_module_grad(model, True)
+        if spec.family == "videomae":
+            _set_videomae_grad_checkpointing(model, True)
         return
 
     if stage not in ("head", "partial"):
@@ -453,8 +602,12 @@ def set_trainable_stage(model: nn.Module, model_name: str, stage: str) -> None:
 
     _set_module_grad(model, False)
     _set_module_grad(getattr(model, spec.head_attr), True)
+    if spec.family == "videomae":
+        _set_module_grad(model.fc_norm, True)
 
     if stage == "head":
+        if spec.family == "videomae":
+            _set_videomae_grad_checkpointing(model, False)
         return
 
     if spec.family == "video_resnet":
@@ -479,6 +632,14 @@ def set_trainable_stage(model: nn.Module, model_name: str, stage: str) -> None:
         _set_module_grad(model.s3d.classifier, True)
         _set_module_grad(model.r2p1d.layer4, True)
         _set_module_grad(model.r2p1d.fc, True)
+    elif spec.family == "videomae":
+        layers = model.videomae.encoder.layer
+        n_unfreeze = min(4, len(layers))
+        for block in layers[-n_unfreeze:]:
+            _set_module_grad(block, True)
+        if getattr(model.videomae, "layernorm", None) is not None:
+            _set_module_grad(model.videomae.layernorm, True)
+        _set_videomae_grad_checkpointing(model, True)
 
 
 def get_optimizer_param_groups(
@@ -501,7 +662,10 @@ def get_optimizer_param_groups(
     for param_name, param in model.named_parameters():
         if not param.requires_grad:
             continue
-        lr = head_lr if param_name.startswith(head_prefix) else backbone_lr
+        is_head = param_name.startswith(head_prefix) or (
+            spec.family == "videomae" and param_name.startswith("fc_norm.")
+        )
+        lr = head_lr if is_head else backbone_lr
         # Bias e parametri di normalizzazione (1D) senza weight decay
         wd = 0.0 if (param.ndim <= 1 or param_name.endswith(".bias")) else weight_decay
         buckets[(lr, wd)].append(param)
@@ -554,6 +718,9 @@ def save_checkpoint(
     if isinstance(model, DualS3DR2Plus1DFusion):
         payload["fusion_dim"] = model.fusion_dim
         payload["branch_dropout"] = model.branch_dropout
+    base = getattr(model, "backbone", model)
+    if hasattr(base, "videomae") and hasattr(base.videomae, "config"):
+        payload["hf_config"] = _sanitize_for_checkpoint(base.videomae.config.to_dict())
     if extra:
         payload["extra"] = _sanitize_for_checkpoint(extra)
     torch.save(payload, out_path)
@@ -571,6 +738,7 @@ def load_checkpoint(
     dropout = float(ckpt.get("dropout", 0.3))
     fusion_dim = int(ckpt.get("fusion_dim", 128))
     branch_dropout = float(ckpt.get("branch_dropout", 0.2))
+    hf_config = ckpt.get("hf_config")
 
     if "temporal_head_cfg" in ckpt:
         from src.temporal_head import CausalTemporalActionModel, CausalTemporalHead
@@ -581,6 +749,7 @@ def load_checkpoint(
             pretrained=False,
             num_classes=num_classes,
             dropout=dropout,
+            hf_config=hf_config,
         )
         t_cfg = dict(ckpt["temporal_head_cfg"])
         head = CausalTemporalHead(**t_cfg)
@@ -598,6 +767,7 @@ def load_checkpoint(
             dropout=dropout,
             fusion_dim=fusion_dim,
             branch_dropout=branch_dropout,
+            hf_config=hf_config,
         )
     model.load_state_dict(ckpt["state_dict"])
     model.to(device)

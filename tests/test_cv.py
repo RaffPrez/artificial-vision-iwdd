@@ -91,6 +91,25 @@ class TestRobustRecipe(unittest.TestCase):
         after = ema.module[1].weight.detach()
         self.assertFalse(torch.allclose(before, after))
 
+    def test_run_epoch_grad_accum_partial_last_window(self) -> None:
+        torch.manual_seed(1)
+        model = nn.Sequential(nn.Flatten(), nn.Linear(3 * 2 * 4 * 4, 1))
+        before = model[1].weight.detach().clone()
+        x = torch.randn(5, 3, 2, 4, 4)  # 5 sample, batch_size=2 -> 3 batch (finestra parziale finale = 1 batch)
+        y = torch.randint(0, 2, (5,)).float()
+        loader = DataLoader(TensorDataset(x, y), batch_size=2, shuffle=False)
+        opt = torch.optim.SGD(model.parameters(), lr=0.1)
+        m = _run_epoch(
+            model,
+            loader,
+            nn.BCEWithLogitsLoss(),
+            torch.device("cpu"),
+            optimizer=opt,
+            grad_accum=2,
+        )
+        self.assertTrue(torch.isfinite(torch.tensor(m["loss"])))
+        self.assertFalse(torch.allclose(before, model[1].weight.detach()))
+
     def test_lookup_teacher_prob_and_load_oof_chunks(self) -> None:
         chunks = [(0.0, 3.2, 0.2), (3.2, 6.4, 0.8)]
         # Match esatto sul primo chunk

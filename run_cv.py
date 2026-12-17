@@ -183,6 +183,7 @@ def train_one_fold(
             epochs=args.epochs_head, device=device, use_amp=use_amp, patience=0,
             label_smoothing=args.label_smoothing,
             on_best=(_save_best if (val_loader is not None or args.epochs_ft <= 0) else None),
+            grad_accum=args.grad_accum,
         )
 
     if args.epochs_ft > 0:
@@ -200,6 +201,7 @@ def train_one_fold(
             epochs=args.epochs_ft, device=device, use_amp=use_amp, patience=args.patience,
             label_smoothing=args.label_smoothing, on_best=_save_best,
             mixup_alpha=args.mixup_alpha, ema_decay=args.ema_decay,
+            grad_accum=args.grad_accum,
         )
 
 
@@ -261,6 +263,20 @@ def _row(name: str, m: dict[str, Any]) -> str:
         f"{name:<14} | F1={m['f1']:.4f} | P={m['precision']:.3f} R={m['recall']:.3f} | D={d:<7} | "
         f"e={sc.get('mislocalized_early', 0)} fa={sc.get('false_alarm', 0)} m={sc.get('missed', 0)}"
     )
+
+
+def _print_fold_summary(fold_idx: int, chunks: Chunks, thresholds: Sequence[float]) -> None:
+    """Stampa subito il riepilogo del singolo fold usando SOLO le label di dataset/train/."""
+    gt_all = ev.load_ground_truth(str(config.TRAIN_DIR / "labels"))
+    gt = {s: gt_all[s] for s in chunks}
+    summary_thrs = sorted({float(t) for t in (0.45, 0.50, 0.55, 0.60)} & {float(t) for t in thresholds})
+    if not summary_thrs:
+        summary_thrs = [0.50]
+    print(f"  [fold {fold_idx}] Riepilogo su {len(chunks)} video esclusi (train/):")
+    for thr in summary_thrs:
+        evals = evaluate_pooled(chunks, gt, thr)
+        m = _metrics(evals)
+        print("    " + _row(f"F{fold_idx} thr={thr:.2f}", m))
 
 
 def aggregate(
@@ -336,6 +352,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--aggregate-only", action="store_true", help="Non addestra: aggrega i fold gia' calcolati")
     p.add_argument("--img-size", type=int, default=None)
     p.add_argument("--batch-size", type=int, default=16)
+    p.add_argument("--grad-accum", type=int, default=1, help="Gradient accumulation steps")
     p.add_argument("--epochs-head", type=int, default=4)
     p.add_argument("--epochs-ft", type=int, default=15)
     p.add_argument("--head-lr", type=float, default=1e-3)
@@ -407,6 +424,7 @@ def main() -> None:
                 train_one_fold(args, k, train_recs, ckpt, device, teacher_chunks=teacher_chunks)
             chunks = score_fold(ckpt, held_out, device)
             scores.write_text(json.dumps(chunks), encoding="utf-8")
+            _print_fold_summary(k, chunks, args.thresholds)
             print(f"[fold {k}] completato in {(time.perf_counter() - t0) / 60:.1f} min")
 
     fold_files = [_fold_paths(out_dir, k)[1] for k in range(args.folds)]

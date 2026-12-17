@@ -25,6 +25,8 @@ Regola: ogni esperimento riporta le metriche ufficiali prodotte da `eval.py --st
 | E08-ens-3m-045 | v2 | Ensemble `0.6×s3d_v2 + 0.1×r2plus1d_v2 + 0.3×mvit_v2` | Nessuno | `thr=0.45, k=1, smooth=False` | 0.6327 | 0.646 / 0.620 | 1.903 | 0.640 / 0.600 | 9 / 7 / 9 | 0.436 | Holdout globale (`F1=0.7838`) ma su val crolla: conferma di **scartare `thr=0.45`** e tenere `thr=0.50` |
 | E09-tube | v2b | `s3d` Crop-Tube (`s3d_tube.pt`) | `yolov8n + ByteTrack` | `thr=0.65, max 4 tubi + full` | 0.5085 | 0.441 / 0.600 | **1.700** | 0.560 / 0.640 | 17 / 20 / **2** | 0.446 | Holdout `0.7273` (`thr=0.65`, `m=4`): abbatte i `missed` a **`2`** su val, ma il `max` su 4–5 tubi + `pos_weight=2.84` fa esplodere `FA` (`20`) ed `early` (`17`) (scartata) |
 | E09-tube-v2 | v2b | `s3d` Crop-Tube da Kinetics (`s3d_tube_v2.pt`) | `yolov8n + ByteTrack` | `thr=0.45, pos_weight=1.0` | 0.5625 | 0.587 / 0.540 | 2.111 | 0.600 / 0.480 | 8 / 10 / 14 | 0.446 | Prova definitiva da Kinetics-400 (`holdout 0.5507`; `thr=0.50`: `FA=3`, `F1=0.5063`): senza GT sui box attori le label dei tubi sono rumorose e Stage B overfitta → **conferma `E08-ens-3m-050` vincitore assoluto** |
+| E11-r2p1d-full | v3 | `r2plus1d_18` (`r2plus1d_v3_kd_full.pt`) | Nessuno | `thr=0.50, k=1, KD + full-train 400 video` | 0.5934 | 0.659 / 0.540 | 2.370 | 0.440 / 0.640 | 6 / 6 / 15 | 0.188 | In linea con la CV: conservativo a `0.50` per `kd_temp=1.5 + MixUp` |
+| E11-s3d-full | v3 | `s3d` (`s3d_v3_kd_full.pt`) | Nessuno | `thr=0.50, k=1, KD + full-train 400 video` | 0.6071 | 0.548 / 0.680 | 2.206 | 0.560 / **0.800** | 13 / 15 / **3** | **0.111** | Slittamento soglia verso l'alto da `pos_per_video=2` (pochi `missed`, ma troppi `FA`/`early` a `0.50`) |
 
 ### E06 — Chunk sovrapposti + persistenza (FabioBranch, `run_overlap_grid.py`)
 
@@ -34,3 +36,15 @@ Regola: ogni esperimento riporta le metriche ufficiali prodotte da `eval.py --st
 - **Singoli modelli (solo holdout):** `s3d_v2` sequenziale `0.725` vs sovrapposto `stride=0.4, k=3, thr=0.45` `0.737` (Delay `1.86→1.39s`); `r2plus1d_v2` meglio sequenziale (`0.714`), sovrapposti `≤ 0.694`.
 - **Costo:** ensemble `44.6 ms`/chunk su T4 → carico `11%` a stride 0.4 (tempo reale ok), VRAM `0.267 GiB`.
 - **Conclusione:** con questi modelli i chunk sovrapposti **riducono il Delay** ma **non migliorano l'F1** su val (piu' occasioni di scatto precoce/falso allarme): si mantengono i **chunk sequenziali**. Lo script resta utile per ripetere il confronto con modelli nuovi (es. MViT, ensemble E07): basta cambiare `--weights`.
+
+### Cross-validation 5-fold su `train/` (400 video, `val/` intoccato) — E10 / E11
+
+| Run | Architettura / Metodo | OOF F1 `@0.50` | Picco OOF | P / R (`@0.50`) | Early / FA / Missed | Media per fold ± std | Note |
+|---|---|---:|---:|---:|---:|---:|---|
+| E10-r2p1d-base | `r2plus1d_18` (CV baseline) | 0.5373 | 0.6022 (`@0.40`) | — | — | 0.518 ± 0.154 | Instabile per `inner_val` piccolo (33 video: fold 2 crolla a `0.226`) |
+| E10-r2p1d-v3 | `r2plus1d_v3_ema` (no inner val, EMA, MixUp) | 0.6310 | 0.6310 (`@0.50`) | 0.723 / 0.560 | 25 / 16 / 61 | 0.631 ± 0.046 | **IC 95% `[0.562, 0.692]`**, +9.4% rispetto alla baseline CV |
+| E10-s3d-v3 | `s3d_v3_ema` (no inner val, EMA, MixUp) | 0.5595 | 0.6378 (`@0.70`) | 0.500 / 0.635 | 44 / 81 / 27 | 0.557 ± 0.077 | A `@0.70`: `P=0.651 R=0.625`, `e=27 fa=39 m=47` |
+| E10b-gru | `CausalTemporalHead` GRU (5-fold CV OOF) | `s3d` 0.6178 / `r2p1d` 0.5746 | — | — | — | — | `s3d` cala vs picco `0.6378`; `r2p1d` va in overfit |
+| E10b-scalar | `ScalarCausalCalibrator` (6 parametri) | `s3d` 0.6131 / `r2p1d` 0.5886 | — | — | — | — | Scartata: apprende `w_first=-0.70`, penalizzando gli onset nei primi secondi |
+| E11-teacher-oof | Teacher OOF 50/50 (`s3d_v3_ema + r2plus1d_v3_ema`) | — | **0.6649 (`@0.55`)** | — | 28 / 20 / 47 (`@0.55`) | — | Riferimento OOF per distillazione |
+| E11-r2p1d-kd-cv | `r2plus1d_v3_kd` (distillazione OOF) | **0.6346** | **0.6412 (`@0.40`)** | 0.732 / 0.560 | — / **14** / — | 0.633 ± 0.051 | Miglior modello singolo OOF finora |
