@@ -8,6 +8,7 @@ from pathlib import Path
 
 import torch
 
+from eval_oof_checks import ScalarCausalCalibrator
 from run_temporal_cv import build_video_targets, compute_temporal_loss
 from src.dataset import VideoRecord
 from src.model import (
@@ -122,6 +123,23 @@ class TestTemporalHead(unittest.TestCase):
         self.assertTrue(torch.all(nt == 0.0))
         self.assertTrue(torch.all(nw == 1.0))
         self.assertFalse(bool(ne.any()))
+
+    def test_scalar_causal_calibrator_identity_and_causality(self) -> None:
+        torch.manual_seed(3)
+        cal = ScalarCausalCalibrator()
+        z = torch.randn(6)
+        with torch.no_grad():
+            out_init = cal(z).reshape(-1)
+            self.assertTrue(torch.allclose(out_init, z, atol=1e-6))
+
+            cal.linear.weight.copy_(torch.tensor([[0.8, 0.3, -0.2, 0.15, -0.4]]))
+            cal.linear.bias.fill_(-0.1)
+            y_orig = cal(z).reshape(-1)
+
+            z_mod = z.clone()
+            z_mod[3:] += 4.5
+            y_mod = cal(z_mod).reshape(-1)
+            self.assertTrue(torch.allclose(y_orig[:3], y_mod[:3], atol=1e-6))
 
 
 if __name__ == "__main__":
