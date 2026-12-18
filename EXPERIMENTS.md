@@ -40,7 +40,7 @@ Regola: ogni esperimento riporta le metriche ufficiali prodotte da `eval.py --st
 - **Costo:** ensemble `44.6 ms`/chunk su T4 → carico `11%` a stride 0.4 (tempo reale ok), VRAM `0.267 GiB`.
 - **Conclusione:** con questi modelli i chunk sovrapposti **riducono il Delay** ma **non migliorano l'F1** su val (piu' occasioni di scatto precoce/falso allarme): si mantengono i **chunk sequenziali**. Lo script resta utile per ripetere il confronto con modelli nuovi (es. MViT, ensemble E07): basta cambiare `--weights`.
 
-### Cross-validation 5-fold su `train/` (400 video, `val/` intoccato) — E10 / E11 / E12 / E14
+### Cross-validation 5-fold su `train/` (400 video, `val/` intoccato) — E10 / E11 / E12 / E14 / E15
 
 | Run | Architettura / Metodo | OOF F1 `@0.50` | Picco OOF | P / R (`@0.50`) | Early / FA / Missed | Media per fold ± std | Note |
 |---|---|---:|---:|---:|---:|---:|---|
@@ -55,3 +55,7 @@ Regola: ogni esperimento riporta le metriche ufficiali prodotte da `eval.py --st
 | E12-videomae-large-f0 | `videomae_large_k400_v3` (304M, K400) | 0.6364 (F0) | 0.6765 (`@0.45`, F0) | 0.808 / 0.525 (F0) | 2 / 1 / 15 (F0) | — | Solo Fold 0: scartato rispetto a `videomae_base_ssv2` (`0.7368` su Fold 0) |
 | E14-vmae-zoom | `videomae_base_ssv2_v3` + `Flip-TTA + Motion-Zoom 2×` | **0.6702** | **0.6702 (`@0.50`)** | **0.723 / 0.625** | 17 / 29 / **56** | **0.668 ± 0.056** | **Zero ri-training (+3.51% OOF vs Full)**: `stR=0.53 dyR=0.72`, `night=0.750`, `IC 95% [0.608, 0.727]` |
 | E14-pair-zoom | `TTA+Z(boost) + r2plus1d_v3_kd` (`6/4` / `7/3`) | 0.6831 (`7/3`) | **0.7032 (`6/4 @0.40`)** | 0.701 / 0.705 (`@0.40`) | 30 / 28 / **27** (`@0.40`) | **0.704 ± 0.031** | Varianza tra fold dimezzata (`0.031`), `stR=0.61 dyR=0.80`, `D=2.06s`, `IC 95% [0.650, 0.764]` |
+| E15-vmae-v4 | `videomae_base_ssv2_v4_llrd` (6/12, LLRD=0.75, warmup=2, 16 ep) | **0.6630** | **0.6862 (`@0.45`)** | 0.733 / 0.645 (`@0.45`) | **16** / 29 / 53 (`@0.45`) | **0.661 ± 0.051** | 5/5 fold sopra `v3` (`+2.79% @0.50`, `+2.66% @0.45`, `+8.13% @0.60`), `IC 95% [0.601, 0.725]` |
+| E15-vmae-v4-zoom | `videomae_base_ssv2_v4_llrd` + `TTA+Z(0.25)` | 0.6742 | **0.7005 (`@0.45`)** | **0.753 / 0.655** (`@0.45`) | **15** / 27 / 53 (`@0.45`) | 0.697 ± 0.082 (`@0.45`) | **1 SOLO modello sfonda `0.70` OOF**, `stR=0.57 dyR=0.74`, `IC 95% [0.640, 0.753]` |
+| E15-pair-v4-ema | `0.6×v4_llrd + 0.4×r2plus1d_v3_ema` | **0.6966** | **0.7097 (`@0.45`)** | **0.767 / 0.660** (`@0.45`) | 22 / **16** / 44 (`@0.45`) | **0.710 ± 0.031** (`@0.45`) | Record senza TTA/Zoom, `stR=0.54 dyR=0.78`, `day=0.704 night=0.738`, `IC 95% [0.652, 0.767]` |
+| E15-pair-v4-zoom | `0.6×v4_llrd[TTA+Z(0.25)] + 0.4×r2plus1d_v3_kd` | 0.6590 | **0.7249 (`@0.40`)** | 0.746 / **0.705** (`@0.40`) | 23 / 23 / **34** (`@0.40`) | **0.726 ± 0.053** (`@0.40`) | **Nuovo record assoluto OOF**: `stR=0.59 dyR=0.82`, `day=0.718 night=0.758`, `D=2.14s`, `0.7062 @0.45`, `IC 95% [0.670, 0.784]` |

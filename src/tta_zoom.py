@@ -8,7 +8,34 @@ import cv2
 import numpy as np
 import torch
 
-from test import _clip_to_tensor
+
+def _clip_to_tensor(
+    frames_rgb: Sequence[np.ndarray],
+    mean_t: torch.Tensor,
+    std_t: torch.Tensor,
+    device: torch.device,
+) -> torch.Tensor:
+    """Converte 16 frame RGB uint8 in tensore (1, 3, 16, H, W) normalizzato."""
+    arr = np.stack(frames_rgb, axis=0)  # (T, H, W, 3)
+    tensor = torch.from_numpy(arr).permute(3, 0, 1, 2).contiguous().float().div_(255.0)
+    tensor = (tensor - mean_t) / std_t
+    return tensor.unsqueeze(0).to(device, non_blocking=(device.type == "cuda"))
+
+
+def combine_tta_zoom_prob(
+    p_full: float,
+    p_flip: float,
+    p_zoom: float,
+    motion_peak: float,
+    zoom_weight: float = 0.25,
+    zoom_gate: float = 8.0,
+) -> float:
+    """Combina Flip-TTA e Motion-Zoom 2x (applica lo zoom solo se il movimento supera `zoom_gate`)."""
+    p_tta = 0.5 * (float(p_full) + float(p_flip))
+    if float(zoom_weight) <= 0.0 or float(motion_peak) < float(zoom_gate):
+        return p_tta
+    w = min(max(float(zoom_weight), 0.0), 1.0)
+    return (1.0 - w) * p_tta + w * float(p_zoom)
 
 
 def compute_motion_crop_box(

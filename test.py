@@ -20,6 +20,7 @@ import config
 from src.detector_tracker import ActorDetectorTracker, TrackedObject
 from src.model import load_checkpoint
 from src.postprocess import ChunkDecision, OnlineDumpingPostprocessor
+from src.tta_zoom import combine_tta_zoom_prob, predict_chunk_tta_zoom
 
 
 def resolve_action_weights(weights_arg: str | Path | None) -> Path:
@@ -113,6 +114,10 @@ def analyze_video_streaming(
     ]
     | None = None,
     ensemble: list[tuple[torch.nn.Module, dict[str, Any], float]] | None = None,
+    tta_zoom_weight: float = 0.0,
+    tta_zoom_only_first: bool = False,
+    zoom_frac: float = 0.55,
+    zoom_gate: float = 8.0,
 ) -> tuple[int | None, list[ChunkDecision]]:
     """Elabora un video frame-by-frame in streaming (singolo modello o ensemble, RAM/VRAM costanti)."""
     postprocessor.reset()
@@ -170,13 +175,34 @@ def analyze_video_streaming(
     frame_buffers: dict[int, deque[np.ndarray]] = {
         sz: deque(maxlen=clip_len) for sz in unique_sizes
     }
+    use_tta_zoom = float(tta_zoom_weight) > 0.0
+    orig_buffer: deque[np.ndarray] = deque(maxlen=clip_len)
     time_buffer: deque[float] = deque(maxlen=clip_len)
     decisions: list[ChunkDecision] = []
 
     def _score_buffers(pad_short: bool = False) -> float:
         pred_fn = chunk_predictor or _predict_chunk_prob
         prob_sum = 0.0
-        for m, sz, m_mean_t, m_std_t, weight in specs:
+        for idx, (m, sz, m_mean_t, m_std_t, weight) in enumerate(specs):
+            if use_tta_zoom and chunk_predictor is None and (not tta_zoom_only_first or idx == 0):
+                orig_frames = list(orig_buffer)
+                if pad_short:
+                    while len(orig_frames) < clip_len:
+                        orig_frames.append(orig_frames[-1])
+                pf, pfl, pz, peak = predict_chunk_tta_zoom(
+                    m,
+                    orig_frames,
+                    img_size=sz,
+                    mean_t=m_mean_t,
+                    std_t=m_std_t,
+                    device=device,
+                    zoom_frac=zoom_frac,
+                )
+                prob = combine_tta_zoom_prob(
+                    pf, pfl, pz, peak, zoom_weight=tta_zoom_weight, zoom_gate=zoom_gate
+                )
+                prob_sum += weight * prob
+                continue
             frames = list(frame_buffers[sz])
             if pad_short:
                 while len(frames) < clip_len:
@@ -241,6 +267,8 @@ def analyze_video_streaming(
                         chunk_has_actor = True
 
                 rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+                if use_tta_zoom:
+                    orig_buffer.append(rgb)
                 for sz in unique_sizes:
                     rgb_resized = cv2.resize(rgb, (sz, sz), interpolation=cv2.INTER_AREA)
                     frame_buffers[sz].append(rgb_resized)
@@ -335,6 +363,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--yolo-world", action="store_true", help="Usa YOLO-World (attori + rifiuti)")
     parser.add_argument("--yolo-weights", type=str, default=None, help="Pesi YOLO locali")
     parser.add_argument("--tracker", type=str, default="bytetrack.yaml")
+    parser.add_argument(
+        "--tta-zoom-weight",
+        type=float,
+        default=0.0,
+        help="Peso Motion-Zoom 2x + Causal Flip-TTA (0=off, es. 0.25)",
+    )
+    parser.add_argument(
+        "--tta-zoom-only-first",
+        action="store_true",
+        help="Applica Flip-TTA + Motion-Zoom solo al primo modello di --weights",
+    )
+    parser.add_argument("--zoom-frac", type=float, default=0.55)
+    parser.add_argument("--zoom-gate", type=float, default=8.0)
     parser.add_argument("--verbose", action="store_true", help="Stampa punteggi chunk per chunk")
     return parser.parse_args()
 
@@ -401,6 +442,10 @@ def main() -> None:
             stride_sec=args.stride_sec,
             verbose=args.verbose,
             ensemble=ensemble_arg,
+            tta_zoom_weight=args.tta_zoom_weight,
+            tta_zoom_only_first=args.tta_zoom_only_first,
+            zoom_frac=args.zoom_frac,
+            zoom_gate=args.zoom_gate,
         )
         out_txt = results_dir / f"{video_path.stem}.txt"
         with out_txt.open("w", encoding="utf-8") as f:
