@@ -600,7 +600,12 @@ def _set_module_grad(module: nn.Module, requires_grad: bool) -> None:
         param.requires_grad = requires_grad
 
 
-def set_trainable_stage(model: nn.Module, model_name: str, stage: str) -> None:
+def set_trainable_stage(
+    model: nn.Module,
+    model_name: str,
+    stage: str,
+    unfreeze_blocks: int | None = None,
+) -> None:
     """Configura quali blocchi sono addestrabili per il fine-tuning graduale.
 
     - ``"head"`` (Stadio A): congela tutto il backbone, allena solo la testa finale.
@@ -666,7 +671,8 @@ def set_trainable_stage(model: nn.Module, model_name: str, stage: str) -> None:
         _set_module_grad(model.r2p1d.fc, True)
     elif spec.family == "videomae":
         layers = model.videomae.encoder.layer
-        n_unfreeze = min(4, len(layers))
+        n_req = 4 if unfreeze_blocks is None else max(1, int(unfreeze_blocks))
+        n_unfreeze = min(n_req, len(layers))
         for block in layers[-n_unfreeze:]:
             _set_module_grad(block, True)
         if getattr(model.videomae, "layernorm", None) is not None:
@@ -680,17 +686,15 @@ def get_optimizer_param_groups(
     backbone_lr: float,
     head_lr: float,
     weight_decay: float = 1e-4,
+    layer_decay: float = 1.0,
 ) -> list[dict[str, Any]]:
-    """Costruisce i param_groups per AdamW con LR differenziato backbone/testa."""
+    """Costruisce i param_groups per AdamW con LR differenziato backbone/testa (e opzionale LLRD)."""
     spec = get_model_spec(model_name)
     head_prefix = f"{spec.head_attr}."
+    use_llrd = spec.family == "videomae" and 0.0 < float(layer_decay) < 1.0
+    n_layers = len(model.videomae.encoder.layer) if use_llrd else 0
 
-    buckets: dict[tuple[float, float], list[nn.Parameter]] = {
-        (backbone_lr, weight_decay): [],
-        (backbone_lr, 0.0): [],
-        (head_lr, weight_decay): [],
-        (head_lr, 0.0): [],
-    }
+    buckets: dict[tuple[float, float], list[nn.Parameter]] = {}
     for param_name, param in model.named_parameters():
         if not param.requires_grad:
             continue
@@ -699,10 +703,19 @@ def get_optimizer_param_groups(
             or (spec.family == "videomae" and param_name.startswith("fc_norm."))
             or (spec.family == "swin3d" and param_name.startswith("norm."))
         )
-        lr = head_lr if is_head else backbone_lr
+        if is_head:
+            lr = head_lr
+        elif use_llrd and param_name.startswith("videomae.encoder.layer."):
+            layer_idx = int(param_name.split(".")[3])
+            depth = max(0, (n_layers - 1) - layer_idx)
+            lr = float(backbone_lr) * (float(layer_decay) ** depth)
+        elif use_llrd and param_name.startswith("videomae.embeddings."):
+            lr = float(backbone_lr) * (float(layer_decay) ** n_layers)
+        else:
+            lr = float(backbone_lr)
         # Bias e parametri di normalizzazione (1D) senza weight decay
         wd = 0.0 if (param.ndim <= 1 or param_name.endswith(".bias")) else weight_decay
-        buckets[(lr, wd)].append(param)
+        buckets.setdefault((lr, wd), []).append(param)
 
     return [
         {"params": params, "lr": lr, "weight_decay": wd}
