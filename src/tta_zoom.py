@@ -1,0 +1,113 @@
+"""Causal Horizontal Flip TTA + Motion-Zoom 2x basato su Frame Differencing."""
+
+from __future__ import annotations
+
+from typing import Sequence
+
+import cv2
+import numpy as np
+import torch
+
+from test import _clip_to_tensor
+
+
+def compute_motion_crop_box(
+    frames_rgb: Sequence[np.ndarray],
+    zoom_frac: float = 0.55,
+    min_motion: float = 5.0,
+) -> tuple[tuple[int, int, int, int], float]:
+    """Calcola la box (x1, y1, x2, y2) centrata sul baricentro del movimento nel chunk."""
+    if not frames_rgb:
+        raise ValueError("frames_rgb non puo' essere vuoto.")
+
+    h, w = frames_rgb[0].shape[:2]
+    cw = max(16, min(w, int(round(w * float(zoom_frac)))))
+    ch = max(16, min(h, int(round(h * float(zoom_frac)))))
+
+    def _clamped_box(cx: float, cy: float) -> tuple[int, int, int, int]:
+        x1 = int(round(cx - 0.5 * cw))
+        y1 = int(round(cy - 0.5 * ch))
+        x1 = max(0, min(w - cw, x1))
+        y1 = max(0, min(h - ch, y1))
+        return (x1, y1, x1 + cw, y1 + ch)
+
+    if len(frames_rgb) < 2:
+        return _clamped_box(w / 2.0, h / 2.0), 0.0
+
+    sw = min(w, 160)
+    sh = max(16, int(round(h * sw / max(1, w))))
+
+    def _to_small_gray(rgb: np.ndarray) -> np.ndarray:
+        small = cv2.resize(rgb, (sw, sh), interpolation=cv2.INTER_AREA)
+        return cv2.cvtColor(small, cv2.COLOR_RGB2GRAY).astype(np.float32)
+
+    prev = _to_small_gray(frames_rgb[0])
+    energy = np.zeros((sh, sw), dtype=np.float32)
+    for fr in frames_rgb[1:]:
+        cur = _to_small_gray(fr)
+        energy += np.abs(cur - prev)
+        prev = cur
+    energy /= float(len(frames_rgb) - 1)
+    energy = cv2.GaussianBlur(energy, (0, 0), sigmaX=2.5)
+
+    peak = float(energy.max())
+    if peak < float(min_motion):
+        return _clamped_box(w / 2.0, h / 2.0), peak
+
+    mask = energy >= 0.5 * peak
+    weights = np.where(mask, energy, 0.0)
+    total_w = float(weights.sum())
+    if total_w <= 1e-6:
+        return _clamped_box(w / 2.0, h / 2.0), peak
+
+    ys, xs = np.mgrid[0:sh, 0:sw]
+    cx_small = float((xs * weights).sum() / total_w)
+    cy_small = float((ys * weights).sum() / total_w)
+    cx = (cx_small + 0.5) * (w / float(sw)) - 0.5
+    cy = (cy_small + 0.5) * (h / float(sh)) - 0.5
+    return _clamped_box(cx, cy), peak
+
+
+def crop_and_resize_clip(
+    frames_rgb: Sequence[np.ndarray],
+    box: tuple[int, int, int, int],
+    img_size: int,
+) -> list[np.ndarray]:
+    """Ritaglia i frame RGB su `box` e ridimensiona a (img_size, img_size)."""
+    x1, y1, x2, y2 = box
+    return [
+        cv2.resize(fr[y1:y2, x1:x2], (img_size, img_size), interpolation=cv2.INTER_AREA)
+        for fr in frames_rgb
+    ]
+
+
+def predict_chunk_tta_zoom(
+    model: torch.nn.Module,
+    frames_orig_rgb: Sequence[np.ndarray],
+    img_size: int,
+    mean_t: torch.Tensor,
+    std_t: torch.Tensor,
+    device: torch.device,
+    zoom_frac: float = 0.55,
+    min_motion: float = 5.0,
+) -> tuple[float, float, float, float]:
+    """Esegue un forward batchato [full, hflip(full), motion_zoom] sullo stesso modello."""
+    full_clip = [
+        cv2.resize(fr, (img_size, img_size), interpolation=cv2.INTER_AREA)
+        for fr in frames_orig_rgb
+    ]
+    box, peak = compute_motion_crop_box(
+        frames_orig_rgb, zoom_frac=zoom_frac, min_motion=min_motion
+    )
+    zoom_clip = crop_and_resize_clip(frames_orig_rgb, box, img_size=img_size)
+
+    full_t = _clip_to_tensor(full_clip, mean_t, std_t, device)
+    zoom_t = _clip_to_tensor(zoom_clip, mean_t, std_t, device)
+    flip_t = torch.flip(full_t, dims=[-1])
+    batch = torch.cat([full_t, flip_t, zoom_t], dim=0)
+
+    use_amp = device.type == "cuda"
+    with torch.inference_mode(), torch.amp.autocast(device_type=device.type, enabled=use_amp):
+        probs = torch.sigmoid(model(batch)).reshape(-1).detach().cpu().tolist()
+
+    return float(probs[0]), float(probs[1]), float(probs[2]), float(peak)
