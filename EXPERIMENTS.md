@@ -27,6 +27,9 @@ Regola: ogni esperimento riporta le metriche ufficiali prodotte da `eval.py --st
 | E09-tube-v2 | v2b | `s3d` Crop-Tube da Kinetics (`s3d_tube_v2.pt`) | `yolov8n + ByteTrack` | `thr=0.45, pos_weight=1.0` | 0.5625 | 0.587 / 0.540 | 2.111 | 0.600 / 0.480 | 8 / 10 / 14 | 0.446 | Prova definitiva da Kinetics-400 (`holdout 0.5507`; `thr=0.50`: `FA=3`, `F1=0.5063`): senza GT sui box attori le label dei tubi sono rumorose e Stage B overfitta → **conferma `E08-ens-3m-050` vincitore assoluto** |
 | E11-r2p1d-full | v3 | `r2plus1d_18` (`r2plus1d_v3_kd_full.pt`) | Nessuno | `thr=0.50, k=1, KD + full-train 400 video` | 0.5934 | 0.659 / 0.540 | 2.370 | 0.440 / 0.640 | 6 / 6 / 15 | 0.188 | In linea con la CV: conservativo a `0.50` per `kd_temp=1.5 + MixUp` |
 | E11-s3d-full | v3 | `s3d` (`s3d_v3_kd_full.pt`) | Nessuno | `thr=0.50, k=1, KD + full-train 400 video` | 0.6071 | 0.548 / 0.680 | 2.206 | 0.560 / **0.800** | 13 / 15 / **3** | **0.111** | Slittamento soglia verso l'alto da `pos_per_video=2` (pochi `missed`, ma troppi `FA`/`early` a `0.50`) |
+| E13-vmae-full | v3 | `videomae_base_ssv2` (`videomae_base_ssv2_full.pt`) | Nessuno | `thr=0.45, k=1, full-train 400 video` | **0.6729** | 0.632 / 0.720 | 2.722 | 0.680 / 0.760 | 7 / 14 / 7 | 0.383 | **Nuovo miglior singolo su `val/`** (`day=0.667`, `night=0.727`) |
+| E13-pair-ema | v3 | **Coppia** `0.6×VideoMAE-SSv2 + 0.4×R(2+1)D-EMA` | Nessuno | `thr=0.45, k=1, smooth=False` | 0.7255 | 0.712 / 0.740 | 2.432 | 0.680 / **0.800** | 6 / 7 / **5** | 0.510 | Solo 2 modelli (OOF `0.6898 @0.45`), `night=0.833` |
+| E13-pair-kd | v3 | **Coppia** `0.7×VideoMAE-SSv2 + 0.3×R(2+1)D-KD` | Nessuno | `thr=0.45, k=1, smooth=False` | **0.7525** | **0.745 / 0.760** | 2.395 | **0.720 / 0.800** | **6** / 7 / 6 | 0.510 | **Record 2 modelli (scelto su OOF `0.7018`)**: `+5.04%` sul vecchio trio `E08`, `day=0.742`, `night=0.833`, `0` late |
 
 ### E06 — Chunk sovrapposti + persistenza (FabioBranch, `run_overlap_grid.py`)
 
@@ -37,7 +40,7 @@ Regola: ogni esperimento riporta le metriche ufficiali prodotte da `eval.py --st
 - **Costo:** ensemble `44.6 ms`/chunk su T4 → carico `11%` a stride 0.4 (tempo reale ok), VRAM `0.267 GiB`.
 - **Conclusione:** con questi modelli i chunk sovrapposti **riducono il Delay** ma **non migliorano l'F1** su val (piu' occasioni di scatto precoce/falso allarme): si mantengono i **chunk sequenziali**. Lo script resta utile per ripetere il confronto con modelli nuovi (es. MViT, ensemble E07): basta cambiare `--weights`.
 
-### Cross-validation 5-fold su `train/` (400 video, `val/` intoccato) — E10 / E11 / E12
+### Cross-validation 5-fold su `train/` (400 video, `val/` intoccato) — E10 / E11 / E12 / E14
 
 | Run | Architettura / Metodo | OOF F1 `@0.50` | Picco OOF | P / R (`@0.50`) | Early / FA / Missed | Media per fold ± std | Note |
 |---|---|---:|---:|---:|---:|---:|---|
@@ -50,3 +53,5 @@ Regola: ogni esperimento riporta le metriche ufficiali prodotte da `eval.py --st
 | E11-r2p1d-kd-cv | `r2plus1d_v3_kd` (distillazione OOF) | **0.6346** | **0.6412 (`@0.40`)** | 0.732 / 0.560 | — / **14** / — | 0.633 ± 0.051 | Miglior CNN singolo OOF |
 | E12-videomae-ssv2 | `videomae_base_ssv2_v3` (86M, SSv2) | **0.6351** | **0.6596 (`@0.45`)** | 0.717 / 0.570 | **15** / 26 / 67 | 0.632 ± 0.060 | **Nuovo miglior modello singolo OOF** (`IC 95% [0.571, 0.692]`, Fold 0 `0.737`) |
 | E12-videomae-large-f0 | `videomae_large_k400_v3` (304M, K400) | 0.6364 (F0) | 0.6765 (`@0.45`, F0) | 0.808 / 0.525 (F0) | 2 / 1 / 15 (F0) | — | Solo Fold 0: scartato rispetto a `videomae_base_ssv2` (`0.7368` su Fold 0) |
+| E14-vmae-zoom | `videomae_base_ssv2_v3` + `Flip-TTA + Motion-Zoom 2×` | **0.6702** | **0.6702 (`@0.50`)** | **0.723 / 0.625** | 17 / 29 / **56** | **0.668 ± 0.056** | **Zero ri-training (+3.51% OOF vs Full)**: `stR=0.53 dyR=0.72`, `night=0.750`, `IC 95% [0.608, 0.727]` |
+| E14-pair-zoom | `TTA+Z(boost) + r2plus1d_v3_kd` (`6/4` / `7/3`) | 0.6831 (`7/3`) | **0.7032 (`6/4 @0.40`)** | 0.701 / 0.705 (`@0.40`) | 30 / 28 / **27** (`@0.40`) | **0.704 ± 0.031** | Varianza tra fold dimezzata (`0.031`), `stR=0.61 dyR=0.80`, `D=2.06s`, `IC 95% [0.650, 0.764]` |

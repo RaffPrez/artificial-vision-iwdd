@@ -1,6 +1,6 @@
 """Factory modelli di Action Recognition, fine-tuning a 2 stadi e checkpoint offline.
 
-Supporta: r2plus1d_18, s3d, mc3_18, r3d_18, mvit_v2_s, dual_s3d_r2p1d,
+Supporta: r2plus1d_18, s3d, mc3_18, r3d_18, mvit_v2_s, swin3d_b, dual_s3d_r2p1d,
 videomae_large_k400, videomae_base_ssv2.
 """
 
@@ -84,6 +84,15 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         mean=MVIT_MEAN,
         std=MVIT_STD,
         family="mvit",
+    ),
+    "swin3d_b": ModelSpec(
+        builder=tv_video.swin3d_b,
+        weights=tv_video.Swin3D_B_Weights.KINETICS400_IMAGENET22K_V1,
+        head_attr="head",
+        img_size=224,
+        mean=IMAGENET_MEAN,
+        std=IMAGENET_STD,
+        family="swin3d",
     ),
     "dual_s3d_r2p1d": ModelSpec(
         builder=None,  # costruito tramite DualS3DR2Plus1DFusion
@@ -483,6 +492,12 @@ def _replace_head(model: nn.Module, spec: ModelSpec, num_classes: int, dropout: 
             nn.Dropout(p=dropout, inplace=True),
             nn.Linear(in_features, num_classes),
         )
+    elif spec.family == "swin3d":
+        in_features = model.head.in_features
+        model.head = nn.Sequential(
+            nn.Dropout(p=dropout),
+            nn.Linear(in_features, num_classes),
+        )
     else:
         raise ValueError(f"Famiglia modello non gestita: {spec.family}")
 
@@ -494,9 +509,7 @@ def get_feature_dim(model: nn.Module, model_name: str) -> int:
         return int(model.classifier[1].in_channels)
     if spec.family == "video_resnet":
         return int(model.fc[1].in_features)
-    if spec.family == "mvit":
-        return int(model.head[1].in_features)
-    if spec.family == "videomae":
+    if spec.family in ("mvit", "swin3d", "videomae"):
         return int(model.head[1].in_features)
     raise ValueError(f"Estrazione feature non supportata per la famiglia '{spec.family}'.")
 
@@ -530,6 +543,11 @@ def extract_features_and_logit(
         if not captured:
             raise RuntimeError("Hook su model.head non attivato durante il forward MViT.")
         return captured[0], logit
+    if spec.family == "swin3d":
+        h = model.norm(model.features(model.pos_drop(model.patch_embed(x))))
+        h = h.permute(0, 4, 1, 2, 3)
+        feat = torch.flatten(model.avgpool(h), 1)
+        return feat, model.head(feat)
     if spec.family == "videomae":
         feat = model.extract_features(x)
         return feat, model.head(feat)
@@ -604,6 +622,8 @@ def set_trainable_stage(model: nn.Module, model_name: str, stage: str) -> None:
     _set_module_grad(getattr(model, spec.head_attr), True)
     if spec.family == "videomae":
         _set_module_grad(model.fc_norm, True)
+    elif spec.family == "swin3d" and hasattr(model, "norm"):
+        _set_module_grad(model.norm, True)
 
     if stage == "head":
         if spec.family == "videomae":
@@ -622,6 +642,18 @@ def set_trainable_stage(model: nn.Module, model_name: str, stage: str) -> None:
         n_blocks = len(model.blocks)
         for block in model.blocks[n_blocks // 2 :]:
             _set_module_grad(block, True)
+        if hasattr(model, "norm"):
+            _set_module_grad(model.norm, True)
+    elif spec.family == "swin3d":
+        # Sblocca gli ultimi 2 blocchi di Stage 3 + PatchMerging3 + Stage 4 (~33.8M / 88M)
+        if len(model.features) >= 7:
+            for block in model.features[4][-2:]:
+                _set_module_grad(block, True)
+            for block in model.features[5:]:
+                _set_module_grad(block, True)
+        else:
+            for block in model.features[len(model.features) // 2 :]:
+                _set_module_grad(block, True)
         if hasattr(model, "norm"):
             _set_module_grad(model.norm, True)
     elif spec.family == "dual_fusion":
@@ -662,8 +694,10 @@ def get_optimizer_param_groups(
     for param_name, param in model.named_parameters():
         if not param.requires_grad:
             continue
-        is_head = param_name.startswith(head_prefix) or (
-            spec.family == "videomae" and param_name.startswith("fc_norm.")
+        is_head = (
+            param_name.startswith(head_prefix)
+            or (spec.family == "videomae" and param_name.startswith("fc_norm."))
+            or (spec.family == "swin3d" and param_name.startswith("norm."))
         )
         lr = head_lr if is_head else backbone_lr
         # Bias e parametri di normalizzazione (1D) senza weight decay
