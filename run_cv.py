@@ -55,7 +55,7 @@ from src.model import (
     load_checkpoint,
 )
 from src.postprocess import OnlineDumpingPostprocessor
-from train import _run_stage, set_seed
+from train import _run_stage, build_stage_b_scheduler, set_seed
 
 Chunks = dict[str, list[tuple[float, float, float]]]
 
@@ -187,15 +187,27 @@ def train_one_fold(
         )
 
     if args.epochs_ft > 0:
-        set_trainable_stage(model, args.model, "partial")
+        set_trainable_stage(
+            model, args.model, "partial", unfreeze_blocks=args.unfreeze_blocks
+        )
         t, tot = count_parameters(model)
-        print(f"  [fold {fold_idx}] Stadio B | params addestrabili {t:,}/{tot:,}")
+        print(
+            f"  [fold {fold_idx}] Stadio B (LLRD={args.llrd}, warmup={args.warmup_epochs}) "
+            f"| params addestrabili {t:,}/{tot:,}"
+        )
         opt = torch.optim.AdamW(
             get_optimizer_param_groups(
-                model, args.model, args.backbone_lr, args.ft_head_lr, args.weight_decay
+                model,
+                args.model,
+                args.backbone_lr,
+                args.ft_head_lr,
+                args.weight_decay,
+                layer_decay=args.llrd,
             )
         )
-        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs_ft, eta_min=1e-6)
+        sched = build_stage_b_scheduler(
+            opt, args.epochs_ft, warmup_epochs=args.warmup_epochs
+        )
         _run_stage(
             f"F{fold_idx}-B", model, train_loader, val_loader, criterion, opt, sched,
             epochs=args.epochs_ft, device=device, use_amp=use_amp, patience=args.patience,
@@ -359,6 +371,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--backbone-lr", type=float, default=3e-5)
     p.add_argument("--ft-head-lr", type=float, default=3e-4)
     p.add_argument("--weight-decay", type=float, default=1e-4)
+    p.add_argument("--unfreeze-blocks", type=int, default=None)
+    p.add_argument("--llrd", type=float, default=1.0)
+    p.add_argument("--warmup-epochs", type=int, default=0)
     p.add_argument("--dropout", type=float, default=0.3)
     p.add_argument("--label-smoothing", type=float, default=0.0)
     p.add_argument("--pos-per-video", type=int, default=1)

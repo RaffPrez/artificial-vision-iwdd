@@ -20,7 +20,7 @@ import numpy as np
 
 import config
 import eval as ev
-from eval_ensemble import _blend_chunks_multi, _selection_key
+from eval_ensemble import _blend_chunks_multi, _generate_weight_grid, _selection_key
 from run_cv import _metrics, _row, bootstrap_f1_ci, evaluate_pooled
 
 Chunks = dict[str, list[tuple[float, float, float]]]
@@ -211,10 +211,103 @@ def evaluate_pair_oof(
     }
 
 
+def evaluate_trio_oof(
+    dir_a: Path,
+    dir_b: Path,
+    dir_c: Path,
+    thresholds: Sequence[float] = (0.40, 0.45, 0.50, 0.55),
+    folds: int = 5,
+    n_boot: int = 1000,
+) -> dict[str, Any]:
+    """Valuta una tripletta di modelli sui file OOF di train/ (val/ intoccato)."""
+    chunks_a_all, fold_of_a = load_oof_json_chunks(dir_a, folds=folds)
+    chunks_b_all, _ = load_oof_json_chunks(dir_b, folds=folds)
+    chunks_c_all, _ = load_oof_json_chunks(dir_c, folds=folds)
+    common = sorted(set(chunks_a_all) & set(chunks_b_all) & set(chunks_c_all))
+    if not common:
+        raise RuntimeError(f"Nessun video in comune tra {dir_a}, {dir_b} e {dir_c}.")
+
+    chunks_a = {s: chunks_a_all[s] for s in common}
+    chunks_b = {s: chunks_b_all[s] for s in common}
+    chunks_c = {s: chunks_c_all[s] for s in common}
+    fold_of = {s: fold_of_a[s] for s in common}
+
+    gt_all = ev.load_ground_truth(str(config.TRAIN_DIR / "labels"))
+    gt = {s: gt_all[s] for s in common}
+
+    print(f"=== VALUTAZIONE TRIO OOF (train/={len(common)} video, val/ intoccato) ===")
+    print(f"A: {dir_a.name} | B: {dir_b.name} | C: {dir_c.name}\n")
+
+    solo: dict[str, Any] = {}
+    for lbl, ch in ((dir_a.name, chunks_a), (dir_b.name, chunks_b), (dir_c.name, chunks_c)):
+        print(f"--- Solo {lbl} ---")
+        solo[lbl] = {}
+        for thr in (0.45, 0.50):
+            m = _metrics(evaluate_pooled(ch, gt, thr))
+            print(_row(f"thr={thr:.2f}", m))
+            solo[lbl][f"{thr:.2f}"] = m
+
+    candidates: list[tuple[tuple[float, float, float, float], tuple[float, ...], float, Chunks, dict[str, Any]]] = []
+    for w in _generate_weight_grid(3):
+        blended = _blend_chunks_multi([chunks_a, chunks_b, chunks_c], w)
+        for thr in thresholds:
+            thr_f = float(thr)
+            m = _metrics(evaluate_pooled(blended, gt, thr_f))
+            candidates.append((_selection_key(w, thr_f, m), w, thr_f, blended, m))
+
+    top10 = sorted(candidates, key=lambda item: item[0], reverse=True)[:10]
+    print("\n--- Top 10 Combinazioni Trio ---")
+    for _, w, thr_f, _, m in top10:
+        tag = f"{int(round(w[0]*100))}/{int(round(w[1]*100))}/{int(round(w[2]*100))} @{thr_f:.2f}"
+        print(_row(tag, m))
+
+    _, best_w, best_thr, best_chunks, _ = top10[0]
+    summary_best = _summarize_candidate(
+        f"Miglior Trio ({best_w[0]:.2f}/{best_w[1]:.2f}/{best_w[2]:.2f})",
+        best_chunks, gt, fold_of, folds, best_thr, n_boot,
+    )
+
+    cands_050 = [c for c in candidates if abs(c[2] - 0.50) < 1e-6]
+    summary_050 = None
+    best_w_050 = best_w
+    if cands_050:
+        _, best_w_050, _, best_chunks_050, _ = max(cands_050, key=lambda item: item[0])
+        if best_w_050 != best_w or abs(best_thr - 0.50) >= 1e-6:
+            summary_050 = _summarize_candidate(
+                f"Miglior Trio @0.50 ({best_w_050[0]:.2f}/{best_w_050[1]:.2f}/{best_w_050[2]:.2f})",
+                best_chunks_050, gt, fold_of, folds, 0.50, n_boot,
+            )
+
+    return {
+        "n_videos": len(common),
+        "dir_a": str(dir_a),
+        "dir_b": str(dir_b),
+        "dir_c": str(dir_c),
+        "solo": solo,
+        "top10": [
+            {
+                "weights": list(w),
+                "threshold": thr_f,
+                "f1": float(m["f1"]),
+                "precision": float(m["precision"]),
+                "recall": float(m["recall"]),
+                "delay_abs_mean": m["delay_abs_mean"],
+                "status_counts": m.get("status_counts", {}),
+            }
+            for _, w, thr_f, _, m in top10
+        ],
+        "best_global": {"weights": list(best_w), **summary_best},
+        "best_at_050": (
+            {"weights": list(best_w_050), **summary_050} if summary_050 is not None else None
+        ),
+    }
+
+
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Valuta coppia 2 modelli sui file OOF di train/ (val/ intoccato)")
+    p = argparse.ArgumentParser(description="Valuta coppia o trio di modelli sui file OOF di train/ (val/ intoccato)")
     p.add_argument("--dir-a", type=Path, required=True, help="Cartella CV del Modello A")
     p.add_argument("--dir-b", type=Path, required=True, help="Cartella CV del Modello B")
+    p.add_argument("--dir-c", type=Path, default=None, help="Cartella CV opzionale del Modello C (Trio OOF)")
     p.add_argument("--folds", type=int, default=5)
     p.add_argument(
         "--thresholds", type=float, nargs="+", default=[0.40, 0.45, 0.50, 0.55, 0.60]
@@ -226,13 +319,23 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    report = evaluate_pair_oof(
-        dir_a=args.dir_a,
-        dir_b=args.dir_b,
-        thresholds=args.thresholds,
-        folds=args.folds,
-        n_boot=args.bootstrap,
-    )
+    if args.dir_c is not None:
+        report = evaluate_trio_oof(
+            dir_a=args.dir_a,
+            dir_b=args.dir_b,
+            dir_c=args.dir_c,
+            thresholds=args.thresholds,
+            folds=args.folds,
+            n_boot=args.bootstrap,
+        )
+    else:
+        report = evaluate_pair_oof(
+            dir_a=args.dir_a,
+            dir_b=args.dir_b,
+            thresholds=args.thresholds,
+            folds=args.folds,
+            n_boot=args.bootstrap,
+        )
     if args.save_json is not None:
         args.save_json.parent.mkdir(parents=True, exist_ok=True)
         args.save_json.write_text(json.dumps(report, indent=2), encoding="utf-8")

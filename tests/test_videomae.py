@@ -194,6 +194,57 @@ class TestVideoMAESupport(unittest.TestCase):
                     out_reload = reloaded(x)
                 self.assertTrue(torch.allclose(direct, out_reload, atol=1e-6))
 
+    def test_unfreeze_blocks_llrd_and_warmup_scheduler(self) -> None:
+        from src.model import build_action_model, get_optimizer_param_groups, set_trainable_stage
+        from train import build_stage_b_scheduler
+
+        fake_tf = _make_fake_transformers_module()
+        with patch.dict(sys.modules, {"transformers": fake_tf}):
+            model = build_action_model(
+                name="videomae_base_ssv2", pretrained=True, num_classes=1, dropout=0.2
+            )
+            set_trainable_stage(model, "videomae_base_ssv2", "partial", unfreeze_blocks=5)
+            self.assertFalse(any(p.requires_grad for p in model.videomae.encoder.layer[0].parameters()))
+            for idx in range(1, 6):
+                self.assertTrue(all(p.requires_grad for p in model.videomae.encoder.layer[idx].parameters()))
+
+            groups = get_optimizer_param_groups(
+                model,
+                "videomae_base_ssv2",
+                backbone_lr=4e-5,
+                head_lr=2e-4,
+                weight_decay=0.05,
+                layer_decay=0.75,
+            )
+
+            def _lr_for(param: nn.Parameter) -> float:
+                for g in groups:
+                    if any(p is param for p in g["params"]):
+                        return float(g["lr"])
+                raise AssertionError("Parametro mancante dai param_groups.")
+
+            self.assertAlmostEqual(_lr_for(model.head[1].weight), 2e-4, places=10)
+            self.assertAlmostEqual(_lr_for(model.fc_norm.weight), 2e-4, places=10)
+            for idx in range(1, 6):
+                depth = 5 - idx
+                self.assertAlmostEqual(
+                    _lr_for(model.videomae.encoder.layer[idx].weight),
+                    4e-5 * (0.75 ** depth),
+                    places=10,
+                )
+
+            opt = torch.optim.AdamW(groups)
+            sched = build_stage_b_scheduler(opt, epochs_ft=10, warmup_epochs=2)
+            lrs_head = [opt.param_groups[0]["lr"]]
+            for _ in range(10):
+                opt.step()
+                sched.step()
+                lrs_head.append(opt.param_groups[0]["lr"])
+            # Cresce durante le prime 2 epoche di warmup, poi scende col cosine
+            self.assertLess(lrs_head[0], lrs_head[1])
+            self.assertLess(lrs_head[1], lrs_head[2])
+            self.assertGreater(lrs_head[2], lrs_head[-1])
+
 
 if __name__ == "__main__":
     unittest.main()

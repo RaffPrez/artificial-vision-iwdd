@@ -92,8 +92,8 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         weights=tv_video.Swin3D_T_Weights.KINETICS400_V1,
         head_attr="head",
         img_size=224,
-        mean=SWIN3D_MEAN,
-        std=SWIN3D_STD,
+        mean=IMAGENET_MEAN,
+        std=IMAGENET_STD,
         family="swin3d",
     ),
     "swin3d_s": ModelSpec(
@@ -101,8 +101,8 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         weights=tv_video.Swin3D_S_Weights.KINETICS400_V1,
         head_attr="head",
         img_size=224,
-        mean=SWIN3D_MEAN,
-        std=SWIN3D_STD,
+        mean=IMAGENET_MEAN,
+        std=IMAGENET_STD,
         family="swin3d",
     ),
     "swin3d_b": ModelSpec(
@@ -110,8 +110,8 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         weights=tv_video.Swin3D_B_Weights.KINETICS400_IMAGENET22K_V1,
         head_attr="head",
         img_size=224,
-        mean=SWIN3D_MEAN,
-        std=SWIN3D_STD,
+        mean=IMAGENET_MEAN,
+        std=IMAGENET_STD,
         family="swin3d",
     ),
     "dual_s3d_r2p1d": ModelSpec(
@@ -529,9 +529,7 @@ def get_feature_dim(model: nn.Module, model_name: str) -> int:
         return int(model.classifier[1].in_channels)
     if spec.family == "video_resnet":
         return int(model.fc[1].in_features)
-    if spec.family in ("mvit", "swin3d"):
-        return int(model.head[1].in_features)
-    if spec.family == "videomae":
+    if spec.family in ("mvit", "swin3d", "videomae"):
         return int(model.head[1].in_features)
     raise ValueError(f"Estrazione feature non supportata per la famiglia '{spec.family}'.")
 
@@ -565,6 +563,11 @@ def extract_features_and_logit(
         if not captured:
             raise RuntimeError(f"Hook su model.head non attivato durante il forward {spec.family}.")
         return captured[0], logit
+    if spec.family == "swin3d":
+        h = model.norm(model.features(model.pos_drop(model.patch_embed(x))))
+        h = h.permute(0, 4, 1, 2, 3)
+        feat = torch.flatten(model.avgpool(h), 1)
+        return feat, model.head(feat)
     if spec.family == "videomae":
         feat = model.extract_features(x)
         return feat, model.head(feat)
@@ -617,7 +620,12 @@ def _set_module_grad(module: nn.Module, requires_grad: bool) -> None:
         param.requires_grad = requires_grad
 
 
-def set_trainable_stage(model: nn.Module, model_name: str, stage: str) -> None:
+def set_trainable_stage(
+    model: nn.Module,
+    model_name: str,
+    stage: str,
+    unfreeze_blocks: int | None = None,
+) -> None:
     """Configura quali blocchi sono addestrabili per il fine-tuning graduale.
 
     - ``"head"`` (Stadio A): congela tutto il backbone, allena solo la testa finale.
@@ -639,6 +647,8 @@ def set_trainable_stage(model: nn.Module, model_name: str, stage: str) -> None:
     _set_module_grad(getattr(model, spec.head_attr), True)
     if spec.family == "videomae":
         _set_module_grad(model.fc_norm, True)
+    elif spec.family == "swin3d" and hasattr(model, "norm"):
+        _set_module_grad(model.norm, True)
 
     if stage == "head":
         if spec.family == "videomae":
@@ -660,9 +670,15 @@ def set_trainable_stage(model: nn.Module, model_name: str, stage: str) -> None:
         if hasattr(model, "norm"):
             _set_module_grad(model.norm, True)
     elif spec.family == "swin3d":
-        # Congela patch_embed e stage 1..3 (~69% params); sblocca PatchMerging finale + stage 4 + norm + head
-        for block in model.features[5:]:
-            _set_module_grad(block, True)
+        # Sblocca gli ultimi 2 blocchi di Stage 3 + PatchMerging3 + Stage 4 (~33.8M / 88M)
+        if len(model.features) >= 7:
+            for block in model.features[4][-2:]:
+                _set_module_grad(block, True)
+            for block in model.features[5:]:
+                _set_module_grad(block, True)
+        else:
+            for block in model.features[len(model.features) // 2 :]:
+                _set_module_grad(block, True)
         if hasattr(model, "norm"):
             _set_module_grad(model.norm, True)
     elif spec.family == "dual_fusion":
@@ -675,7 +691,8 @@ def set_trainable_stage(model: nn.Module, model_name: str, stage: str) -> None:
         _set_module_grad(model.r2p1d.fc, True)
     elif spec.family == "videomae":
         layers = model.videomae.encoder.layer
-        n_unfreeze = min(4, len(layers))
+        n_req = 4 if unfreeze_blocks is None else max(1, int(unfreeze_blocks))
+        n_unfreeze = min(n_req, len(layers))
         for block in layers[-n_unfreeze:]:
             _set_module_grad(block, True)
         if getattr(model.videomae, "layernorm", None) is not None:
@@ -689,27 +706,36 @@ def get_optimizer_param_groups(
     backbone_lr: float,
     head_lr: float,
     weight_decay: float = 1e-4,
+    layer_decay: float = 1.0,
 ) -> list[dict[str, Any]]:
-    """Costruisce i param_groups per AdamW con LR differenziato backbone/testa."""
+    """Costruisce i param_groups per AdamW con LR differenziato backbone/testa (e opzionale LLRD)."""
     spec = get_model_spec(model_name)
     head_prefix = f"{spec.head_attr}."
+    use_llrd = spec.family == "videomae" and 0.0 < float(layer_decay) < 1.0
+    n_layers = len(model.videomae.encoder.layer) if use_llrd else 0
 
-    buckets: dict[tuple[float, float], list[nn.Parameter]] = {
-        (backbone_lr, weight_decay): [],
-        (backbone_lr, 0.0): [],
-        (head_lr, weight_decay): [],
-        (head_lr, 0.0): [],
-    }
+    buckets: dict[tuple[float, float], list[nn.Parameter]] = {}
     for param_name, param in model.named_parameters():
         if not param.requires_grad:
             continue
-        is_head = param_name.startswith(head_prefix) or (
-            spec.family == "videomae" and param_name.startswith("fc_norm.")
+        is_head = (
+            param_name.startswith(head_prefix)
+            or (spec.family == "videomae" and param_name.startswith("fc_norm."))
+            or (spec.family == "swin3d" and param_name.startswith("norm."))
         )
-        lr = head_lr if is_head else backbone_lr
+        if is_head:
+            lr = head_lr
+        elif use_llrd and param_name.startswith("videomae.encoder.layer."):
+            layer_idx = int(param_name.split(".")[3])
+            depth = max(0, (n_layers - 1) - layer_idx)
+            lr = float(backbone_lr) * (float(layer_decay) ** depth)
+        elif use_llrd and param_name.startswith("videomae.embeddings."):
+            lr = float(backbone_lr) * (float(layer_decay) ** n_layers)
+        else:
+            lr = float(backbone_lr)
         # Bias e parametri di normalizzazione (1D) senza weight decay
         wd = 0.0 if (param.ndim <= 1 or param_name.endswith(".bias")) else weight_decay
-        buckets[(lr, wd)].append(param)
+        buckets.setdefault((lr, wd), []).append(param)
 
     return [
         {"params": params, "lr": lr, "weight_decay": wd}

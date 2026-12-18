@@ -8,7 +8,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from src.tta_zoom import compute_motion_crop_box, predict_chunk_tta_zoom
+from src.tta_zoom import combine_tta_zoom_prob, compute_motion_crop_box, predict_chunk_tta_zoom
 
 
 class TestTTAZoom(unittest.TestCase):
@@ -82,6 +82,20 @@ class TestTTAZoom(unittest.TestCase):
             self.assertGreaterEqual(p, 0.0)
             self.assertLessEqual(p, 1.0)
         self.assertGreaterEqual(peak, 0.0)
+
+    def test_combine_tta_zoom_prob_gate(self) -> None:
+        # Sotto zoom_gate -> solo media Flip-TTA
+        self.assertAlmostEqual(
+            combine_tta_zoom_prob(0.4, 0.6, 0.95, motion_peak=3.0, zoom_weight=0.25, zoom_gate=8.0),
+            0.5,
+            places=6,
+        )
+        # Sopra zoom_gate -> 0.75 * p_tta + 0.25 * p_zoom
+        self.assertAlmostEqual(
+            combine_tta_zoom_prob(0.4, 0.6, 0.9, motion_peak=12.0, zoom_weight=0.25, zoom_gate=8.0),
+            0.75 * 0.5 + 0.25 * 0.9,
+            places=6,
+        )
 
 
 if __name__ == "__main__":

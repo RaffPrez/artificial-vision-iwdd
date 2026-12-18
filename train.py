@@ -370,6 +370,26 @@ def _load_dataloaders(
     )
 
 
+def build_stage_b_scheduler(
+    optimizer: torch.optim.Optimizer,
+    epochs_ft: int,
+    warmup_epochs: int = 0,
+    eta_min: float = 1e-6,
+) -> torch.optim.lr_scheduler.LRScheduler:
+    """CosineAnnealingLR con eventuale warmup lineare iniziale sulle prime `warmup_epochs`."""
+    if warmup_epochs <= 0 or epochs_ft <= warmup_epochs:
+        return torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs_ft, eta_min=eta_min)
+    warmup = torch.optim.lr_scheduler.LinearLR(
+        optimizer, start_factor=0.1, end_factor=1.0, total_iters=warmup_epochs
+    )
+    cosine = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=epochs_ft - warmup_epochs, eta_min=eta_min
+    )
+    return torch.optim.lr_scheduler.SequentialLR(
+        optimizer, schedulers=[warmup, cosine], milestones=[warmup_epochs]
+    )
+
+
 def _default_output_path(model_name: str, dry_run: bool) -> Path:
     short = model_name.replace("_18", "").replace("_v2_s", "_v2s")
     suffix = "_dryrun.pt" if dry_run else "_v1.pt"
@@ -388,6 +408,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--backbone-lr", type=float, default=3e-5, help="LR backbone Stadio B")
     parser.add_argument("--ft-head-lr", type=float, default=3e-4, help="LR testa Stadio B")
     parser.add_argument("--weight-decay", type=float, default=1e-4)
+    parser.add_argument("--unfreeze-blocks", type=int, default=None, help="Numero blocchi profondi da sbloccare in Stage B per VideoMAE (default 4, es. 6)")
+    parser.add_argument("--llrd", type=float, default=1.0, help="Layer-wise LR decay per VideoMAE (1.0=off, es. 0.75)")
+    parser.add_argument("--warmup-epochs", type=int, default=0, help="Epoche di warmup lineare in Stage B (es. 2)")
     parser.add_argument("--dropout", type=float, default=0.3)
     parser.add_argument("--label-smoothing", type=float, default=0.0, help="Label smoothing binario in training (es. 0.05 anti-overfit OOD)")
     parser.add_argument("--pos-per-video", type=int, default=1, help="Clip positive campionate per video positivo in train (es. 2 per bilanciare)")
@@ -504,16 +527,26 @@ def main() -> None:
 
     # Stadio B: fine-tuning selettivo blocchi profondi + testa
     if args.epochs_ft > 0:
-        set_trainable_stage(model, args.model, "partial")
+        set_trainable_stage(
+            model, args.model, "partial", unfreeze_blocks=args.unfreeze_blocks
+        )
         trainable, total = count_parameters(model)
-        print(f"\n--- Stadio B (fine-tuning selettivo) | params addestrabili: {trainable:,}/{total:,} ---")
+        print(
+            f"\n--- Stadio B (fine-tuning selettivo, LLRD={args.llrd}, warmup={args.warmup_epochs}) "
+            f"| params addestrabili: {trainable:,}/{total:,} ---"
+        )
         opt_ft = torch.optim.AdamW(
             get_optimizer_param_groups(
-                model, args.model, args.backbone_lr, args.ft_head_lr, args.weight_decay
+                model,
+                args.model,
+                args.backbone_lr,
+                args.ft_head_lr,
+                args.weight_decay,
+                layer_decay=args.llrd,
             )
         )
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-            opt_ft, T_max=args.epochs_ft, eta_min=1e-6
+        scheduler = build_stage_b_scheduler(
+            opt_ft, args.epochs_ft, warmup_epochs=args.warmup_epochs
         )
         _, best_metrics = _run_stage(
             "StageB",
