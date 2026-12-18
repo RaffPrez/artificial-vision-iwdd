@@ -32,6 +32,8 @@ Regola: ogni esperimento riporta le metriche ufficiali prodotte da `eval.py --st
 | E10-ens-ssm-eq | v2 | Ensemble `swin3d_b_v2 + s3d_v2 + mvit_v2` (1/3) | Nessuno | `thr=0.50, k=1, smooth=False` | 0.7097 | 0.767 / 0.660 | **1.636** | 0.680 / 0.640 | 7 / 3 / 10 | 0.944 | Senza `r2plus1d_v2`: miglior Delay (`1.64s`) e buon `day=0.738`, ma crolla `night=0.444` (`30/30/40 @0.50`: `0.7083`) |
 | E10-ens-4m | v2 | **Ensemble** `swin3d_b_v2 + s3d_v2 + r2plus1d_v2 + mvit_v2` (1/4) | Nessuno | `thr=0.50, k=1, smooth=False` | 0.7253 | 0.805 / 0.660 | 1.970 | 0.680 / 0.640 | 5 / **2** / 11 | 1.063 | **Quartetto 4 architetture (pesi uguali, scelto su holdout `F1=0.7246`, `FA=0`)**: coerenza totale holdout/val, record **`FA=2`**, `night=0.800` |
 | E10-ens-ssr-eq | v2 | **Ensemble RECORD** `swin3d_b_v2 + s3d_v2 + r2plus1d_v2` (1/3) | Nessuno | `thr=0.50, k=1, smooth=False` | **0.7692** | **0.854 / 0.700** | 2.257 | 0.680 / **0.720** | **3** / 3 / 12 | 0.934 | **NUOVO RECORD ASSOLUTO (+6.7% vs E08)**, media semplice `1/3` senza taratura: 1 Transformer (`ImageNet-22K`) + 2 CNN 3D (`day=0.765`, `night=0.800`, `<1 GiB` VRAM; pesi holdout `60/30/10` calano a `0.6392`) |
+| E11-r2p1d-full | v3 | `r2plus1d_18` (`r2plus1d_v3_kd_full.pt`) | Nessuno | `thr=0.50, k=1, KD + full-train 400 video` | 0.5934 | 0.659 / 0.540 | 2.370 | 0.440 / 0.640 | 6 / 6 / 15 | 0.188 | In linea con la CV: conservativo a `0.50` per `kd_temp=1.5 + MixUp` |
+| E11-s3d-full | v3 | `s3d` (`s3d_v3_kd_full.pt`) | Nessuno | `thr=0.50, k=1, KD + full-train 400 video` | 0.6071 | 0.548 / 0.680 | 2.206 | 0.560 / **0.800** | 13 / 15 / **3** | **0.111** | Slittamento soglia verso l'alto da `pos_per_video=2` (pochi `missed`, ma troppi `FA`/`early` a `0.50`) |
 
 ### E06 — Chunk sovrapposti + persistenza (FabioBranch, `run_overlap_grid.py`)
 
@@ -41,3 +43,17 @@ Regola: ogni esperimento riporta le metriche ufficiali prodotte da `eval.py --st
 - **Singoli modelli (solo holdout):** `s3d_v2` sequenziale `0.725` vs sovrapposto `stride=0.4, k=3, thr=0.45` `0.737` (Delay `1.86→1.39s`); `r2plus1d_v2` meglio sequenziale (`0.714`), sovrapposti `≤ 0.694`.
 - **Costo:** ensemble `44.6 ms`/chunk su T4 → carico `11%` a stride 0.4 (tempo reale ok), VRAM `0.267 GiB`.
 - **Conclusione:** con questi modelli i chunk sovrapposti **riducono il Delay** ma **non migliorano l'F1** su val (piu' occasioni di scatto precoce/falso allarme): si mantengono i **chunk sequenziali**. Lo script resta utile per ripetere il confronto con modelli nuovi (es. MViT, ensemble E07): basta cambiare `--weights`.
+
+### Cross-validation 5-fold su `train/` (400 video, `val/` intoccato) — E10 / E11 / E12
+
+| Run | Architettura / Metodo | OOF F1 `@0.50` | Picco OOF | P / R (`@0.50`) | Early / FA / Missed | Media per fold ± std | Note |
+|---|---|---:|---:|---:|---:|---:|---|
+| E10-r2p1d-base | `r2plus1d_18` (CV baseline) | 0.5373 | 0.6022 (`@0.40`) | — | — | 0.518 ± 0.154 | Instabile per `inner_val` piccolo (33 video: fold 2 crolla a `0.226`) |
+| E10-r2p1d-v3 | `r2plus1d_v3_ema` (no inner val, EMA, MixUp) | 0.6310 | 0.6310 (`@0.50`) | 0.723 / 0.560 | 25 / 16 / 61 | 0.631 ± 0.046 | **IC 95% `[0.562, 0.692]`**, +9.4% rispetto alla baseline CV |
+| E10-s3d-v3 | `s3d_v3_ema` (no inner val, EMA, MixUp) | 0.5595 | 0.6378 (`@0.70`) | 0.500 / 0.635 | 44 / 81 / 27 | 0.557 ± 0.077 | A `@0.70`: `P=0.651 R=0.625`, `e=27 fa=39 m=47` |
+| E10b-gru | `CausalTemporalHead` GRU (5-fold CV OOF) | `s3d` 0.6178 / `r2p1d` 0.5746 | — | — | — | — | `s3d` cala vs picco `0.6378`; `r2p1d` va in overfit |
+| E10b-scalar | `ScalarCausalCalibrator` (6 parametri) | `s3d` 0.6131 / `r2p1d` 0.5886 | — | — | — | — | Scartata: apprende `w_first=-0.70`, penalizzando gli onset nei primi secondi |
+| E11-teacher-oof | Teacher OOF 50/50 (`s3d_v3_ema + r2plus1d_v3_ema`) | — | **0.6649 (`@0.55`)** | — | 28 / 20 / 47 (`@0.55`) | — | Riferimento OOF per distillazione |
+| E11-r2p1d-kd-cv | `r2plus1d_v3_kd` (distillazione OOF) | **0.6346** | **0.6412 (`@0.40`)** | 0.732 / 0.560 | — / **14** / — | 0.633 ± 0.051 | Miglior CNN singolo OOF |
+| E12-videomae-ssv2 | `videomae_base_ssv2_v3` (86M, SSv2) | **0.6351** | **0.6596 (`@0.45`)** | 0.717 / 0.570 | **15** / 26 / 67 | 0.632 ± 0.060 | **Nuovo miglior modello singolo OOF** (`IC 95% [0.571, 0.692]`, Fold 0 `0.737`) |
+| E12-videomae-large-f0 | `videomae_large_k400_v3` (304M, K400) | 0.6364 (F0) | 0.6765 (`@0.45`, F0) | 0.808 / 0.525 (F0) | 2 / 1 / 15 (F0) | — | Solo Fold 0: scartato rispetto a `videomae_base_ssv2` (`0.7368` su Fold 0) |

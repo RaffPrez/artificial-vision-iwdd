@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,6 +11,7 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, TensorDataset
 
+from eval_oof_pair import load_oof_json_chunks
 from run_cv import make_stratified_folds
 from src.dataset import VideoRecord, _build_clip_samples, load_teacher_oof_chunks, lookup_teacher_prob
 from train import ModelEMA, _run_epoch
@@ -91,6 +93,25 @@ class TestRobustRecipe(unittest.TestCase):
         after = ema.module[1].weight.detach()
         self.assertFalse(torch.allclose(before, after))
 
+    def test_run_epoch_grad_accum_partial_last_window(self) -> None:
+        torch.manual_seed(1)
+        model = nn.Sequential(nn.Flatten(), nn.Linear(3 * 2 * 4 * 4, 1))
+        before = model[1].weight.detach().clone()
+        x = torch.randn(5, 3, 2, 4, 4)  # 5 sample, batch_size=2 -> 3 batch (finestra parziale finale = 1 batch)
+        y = torch.randint(0, 2, (5,)).float()
+        loader = DataLoader(TensorDataset(x, y), batch_size=2, shuffle=False)
+        opt = torch.optim.SGD(model.parameters(), lr=0.1)
+        m = _run_epoch(
+            model,
+            loader,
+            nn.BCEWithLogitsLoss(),
+            torch.device("cpu"),
+            optimizer=opt,
+            grad_accum=2,
+        )
+        self.assertTrue(torch.isfinite(torch.tensor(m["loss"])))
+        self.assertFalse(torch.allclose(before, model[1].weight.detach()))
+
     def test_lookup_teacher_prob_and_load_oof_chunks(self) -> None:
         chunks = [(0.0, 3.2, 0.2), (3.2, 6.4, 0.8)]
         # Match esatto sul primo chunk
@@ -129,6 +150,22 @@ class TestRobustRecipe(unittest.TestCase):
             self.assertIn("vid0001", blended)
             p0_expected = 0.75 * float(torch.sigmoid(torch.tensor(1.5 / 1.5))) + 0.25 * 0.5
             self.assertAlmostEqual(blended["vid0001"][0][2], p0_expected, places=5)
+
+    def test_load_oof_json_chunks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cv_dir = Path(tmp)
+            (cv_dir / "oof_fold0.json").write_text(
+                json.dumps({"vid0001": [[0.0, 3.2, 0.25], [3.2, 6.4, 0.75]]}),
+                encoding="utf-8",
+            )
+            (cv_dir / "oof_fold1.json").write_text(
+                json.dumps({"vid0002": [[0.0, 3.2, 0.60]]}),
+                encoding="utf-8",
+            )
+            chunks, fold_of = load_oof_json_chunks(cv_dir, folds=2)
+            self.assertEqual(set(chunks), {"vid0001", "vid0002"})
+            self.assertEqual(fold_of, {"vid0001": 0, "vid0002": 1})
+            self.assertEqual(chunks["vid0001"][1], (3.2, 6.4, 0.75))
 
 
 if __name__ == "__main__":
