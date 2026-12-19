@@ -48,6 +48,9 @@ Regola: ogni esperimento riporta le metriche ufficiali prodotte da `eval.py --st
 | E15-v4-pair-kd-040 | v4 | `0.6×v4_llrd[Zoom] + 0.4×R(2+1)D-KD` | Nessuno | `thr=0.40, TTA+Z(0.25) sul 1° modello` | 0.7379 | 0.717 / 0.760 | 2.368 | 0.720 / 0.800 | 8 / 7 / **4** | 0.640 | OOF `0.7249 @0.40`: `day=0.761, night=0.545`, solo `4` missed |
 | E15-v4-pair-kd-045 | v4 | **Coppia** `0.6×v4_llrd[Zoom] + 0.4×R(2+1)D-KD` | Nessuno | `thr=0.45, TTA+Z(0.25) sul 1° modello` | **0.7647** | 0.750 / 0.780 | 2.333 | 0.760 / 0.800 | 6 / 7 / **5** | 0.640 | OOF `0.7062 @0.45`: `day=0.791, night=0.545`, `0` late |
 | E15-v4-pair-ema-045 | v4 | **Coppia** `0.6×v4_llrd + 0.4×R(2+1)D-EMA` | Nessuno | `thr=0.45, k=1, smooth=False` | **0.7647** | 0.750 / 0.780 | 2.538 | **0.800** / 0.760 | 6 / 7 / **5** | **0.510** | **Miglior equilibrio giorno+notte (OOF `0.7097 ± 0.031`)**: `day=0.756`, **`night=0.833 (R=1.00)`**, `low=0.800 (R=1.00)`, `stR=0.800` record |
+| E16-kd-night-single | v4 | `videomae_base_ssv2_v4_kd_night_full.pt` (1 modello) | Nessuno | `thr=0.45, Flip-TTA + Motion-Zoom 2× (w=0.35), KD + balanced-night-aug` | 0.7200 | 0.720 / 0.720 | 2.528 | 0.640 / 0.800 | 7 / 6 / 6 | 0.519 | Alza nettamente la notte sul singolo (`night 0.545→0.727`, `low=1.000`, `FA 9→6`), ma `KD T=1.5` rende il giorno più prudente (`day=0.719`) |
+| E16-kd-night-pair-kd | v4 | Coppia `0.6×v4_kd_night[Z=0.35] + 0.4×R(2+1)D-KD` | Nessuno | `thr=0.45, TTA+Z(0.35) sul 1° modello` | 0.7423 | 0.766 / 0.720 | 2.222 | 0.680 / 0.760 | 6 / **5** / 8 | 0.640 | Record OOF `@0.40` (`0.7333`, `night=0.829`), su `val/`: `day=0.759`, `night=0.600` (`@0.40`: `0.7255`, `night=0.727`, `low=1.000`) |
+| E16-kd-night-pair-ema | v4 | Coppia `0.6×v4_kd_night + 0.4×R(2+1)D-EMA` | Nessuno | `thr=0.45, k=1, smooth=False` | 0.7475 | 0.755 / 0.740 | 2.270 | 0.720 / 0.760 | 5 / 6 / 7 | 0.517 | `day=0.736`, **`night=0.833 (R=1.00)`**, `FA=6`, Delay migliorato (`2.27s`), ma resta sotto `E15-v4-pair-ema-045` (`0.7647`) |
 
 ### E06 — Chunk sovrapposti + persistenza (FabioBranch, `run_overlap_grid.py`)
 
@@ -58,7 +61,7 @@ Regola: ogni esperimento riporta le metriche ufficiali prodotte da `eval.py --st
 - **Costo:** ensemble `44.6 ms`/chunk su T4 → carico `11%` a stride 0.4 (tempo reale ok), VRAM `0.267 GiB`.
 - **Conclusione:** con questi modelli i chunk sovrapposti **riducono il Delay** ma **non migliorano l'F1** su val (piu' occasioni di scatto precoce/falso allarme): si mantengono i **chunk sequenziali**. Lo script resta utile per ripetere il confronto con modelli nuovi (es. MViT, ensemble E07): basta cambiare `--weights`.
 
-### Cross-validation 5-fold su `train/` (400 video, `val/` intoccato) — E10 / E11 / E12 / E14 / E15
+### Cross-validation 5-fold su `train/` (400 video, `val/` intoccato) — E10 / E11 / E12 / E14 / E15 / E16
 
 | Run | Architettura / Metodo | OOF F1 `@0.50` | Picco OOF | P / R (`@0.50`) | Early / FA / Missed | Media per fold ± std | Note |
 |---|---|---:|---:|---:|---:|---:|---|
@@ -84,4 +87,6 @@ Regola: ogni esperimento riporta le metriche ufficiali prodotte da `eval.py --st
 | E15-vmae-v4 | `videomae_base_ssv2_v4_llrd` (6/12, LLRD=0.75, warmup=2, 16 ep) | **0.6630** | **0.6862 (`@0.45`)** | 0.733 / 0.645 (`@0.45`) | **16** / 29 / 53 (`@0.45`) | **0.661 ± 0.051** | 5/5 fold sopra `v3` (`+2.79% @0.50`, `+2.66% @0.45`, `+8.13% @0.60`), `IC 95% [0.601, 0.725]` |
 | E15-vmae-v4-zoom | `videomae_base_ssv2_v4_llrd` + `TTA+Z(0.25)` | 0.6742 | **0.7005 (`@0.45`)** | **0.753 / 0.655** (`@0.45`) | **15** / 27 / 53 (`@0.45`) | 0.697 ± 0.082 (`@0.45`) | **1 SOLO modello sfonda `0.70` OOF**, `stR=0.57 dyR=0.74`, `IC 95% [0.640, 0.753]` |
 | E15-pair-v4-ema | `0.6×v4_llrd + 0.4×r2plus1d_v3_ema` | **0.6966** | **0.7097 (`@0.45`)** | **0.767 / 0.660** (`@0.45`) | 22 / **16** / 44 (`@0.45`) | **0.710 ± 0.031** (`@0.45`) | Record senza TTA/Zoom, `stR=0.54 dyR=0.78`, `day=0.704 night=0.738`, `IC 95% [0.652, 0.767]` |
-| E15-pair-v4-zoom | `0.6×v4_llrd[TTA+Z(0.25)] + 0.4×r2plus1d_v3_kd` | 0.6590 | **0.7249 (`@0.40`)** | 0.746 / **0.705** (`@0.40`) | 23 / 23 / **34** (`@0.40`) | **0.726 ± 0.053** (`@0.40`) | **Nuovo record assoluto OOF**: `stR=0.59 dyR=0.82`, `day=0.718 night=0.758`, `D=2.14s`, `0.7062 @0.45`, `IC 95% [0.670, 0.784]` |
+| E15-pair-v4-zoom | `0.6×v4_llrd[TTA+Z(0.25)] + 0.4×r2plus1d_v3_kd` | 0.6590 | **0.7249 (`@0.40`)** | 0.746 / **0.705** (`@0.40`) | 23 / 23 / **34** (`@0.40`) | **0.726 ± 0.053** (`@0.40`) | `stR=0.59 dyR=0.82`, `day=0.718 night=0.758`, `D=2.14s`, `0.7062 @0.45`, `IC 95% [0.670, 0.784]` |
+| E16-v4-kd-night | `videomae_base_ssv2_v4_kd_night` (KD `0.6×v4+0.4×R2-EMA` + `balanced-night-aug`) | 0.6493 | 0.6795 (`@0.45`) | 0.752 / 0.620 (`@0.45`) | 20 / 18 / 53 (`@0.45`) | 0.643 ± 0.104 (`@0.50`) | Singolo con `TTA+Z(boost) @0.45`: **`0.6968`** (`night=0.746`, `+4.8%` vs `v4_llrd`); con `Z=0.35`: `0.6964`, `FA=14` |
+| E16-pair-kd-night-zoom | `0.6×v4_kd_night[TTA+Z(boost)] + 0.4×r2plus1d_v3_kd` | 0.6609 | **0.7333 (`@0.40`)** | 0.753 / **0.715** (`@0.40`) | 26 / 19 / **29** (`@0.40`) | **0.733 ± 0.046** (`@0.40`) | **Nuovo record assoluto OOF**: `stR=0.62 dyR=0.81`, `day=0.713`, **`night=0.829`** (`+7.1%` vs `E15`), `IC 95% [0.676, 0.789]` |
