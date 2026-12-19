@@ -417,6 +417,7 @@ class IWDDClipDataset(Dataset):
         pos_per_video: int = 1,
         teacher_chunks: dict[str, list[tuple[float, float, float]]] | None = None,
         kd_alpha: float = 0.0,
+        balanced_night_aug: bool = False,
     ) -> None:
         self.samples = _build_clip_samples(
             records,
@@ -431,6 +432,7 @@ class IWDDClipDataset(Dataset):
         self.rng = random.Random(seed)
         self.teacher_chunks = teacher_chunks
         self.kd_alpha = float(kd_alpha)
+        self.balanced_night_aug = bool(balanced_night_aug)
 
         self.mean = torch.tensor(mean, dtype=torch.float32).view(3, 1, 1, 1)
         self.std = torch.tensor(std, dtype=torch.float32).view(3, 1, 1, 1)
@@ -486,9 +488,13 @@ class IWDDClipDataset(Dataset):
         )
 
     def _apply_low_light_aug(self, clip_01: torch.Tensor, sample: ClipSample) -> torch.Tensor:
-        """Simula scene notturne/low-light con probabilita' maggiore sui negativi diurni."""
-        is_day_neg = (sample.label == 0.0) and (sample.record.time_of_day.lower() == "day")
-        p_night = 0.35 if is_day_neg else 0.10
+        """Simula scene notturne/low-light (bilanciata se balanced_night_aug=True)."""
+        is_day = sample.record.time_of_day.lower() == "day"
+        if self.balanced_night_aug:
+            p_night = 0.25 if is_day else 0.10
+        else:
+            is_day_neg = (sample.label == 0.0) and is_day
+            p_night = 0.35 if is_day_neg else 0.10
         if self.rng.random() < p_night:
             gamma = self.rng.uniform(1.5, 2.5)
             gain = self.rng.uniform(0.55, 0.85)
@@ -562,6 +568,7 @@ def build_dataloaders(
     pos_per_video: int = 1,
     teacher_chunks: dict[str, list[tuple[float, float, float]]] | None = None,
     kd_alpha: float = 0.0,
+    balanced_night_aug: bool = False,
 ) -> tuple[DataLoader, DataLoader]:
     """Costruisce train_loader e val_loader dallo split interno di dataset/train/."""
     records = load_video_records(config.TRAIN_DIR)
@@ -581,6 +588,7 @@ def build_dataloaders(
         pos_per_video=pos_per_video,
         teacher_chunks=teacher_chunks,
         kd_alpha=kd_alpha,
+        balanced_night_aug=balanced_night_aug,
     )
     val_ds = IWDDClipDataset(
         records=val_recs,

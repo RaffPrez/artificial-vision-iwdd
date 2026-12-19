@@ -125,6 +125,7 @@ def train_one_fold(
             pos_per_video=args.pos_per_video if is_train else 1,
             teacher_chunks=teacher_chunks if is_train else None,
             kd_alpha=args.kd_alpha if is_train else 0.0,
+            balanced_night_aug=args.balanced_night_aug if is_train else False,
         )
 
     pin = device.type == "cuda"
@@ -384,6 +385,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--teacher-weights", type=float, nargs="+", default=None, help="Pesi del teacher (default uguali)")
     p.add_argument("--kd-alpha", type=float, default=0.0, help="Peso soft-target del teacher in [0, 1] (es. 0.4)")
     p.add_argument("--kd-temp", type=float, default=1.0, help="Temperatura sui logit del teacher (es. 1.5)")
+    p.add_argument("--balanced-night-aug", action="store_true", help="Applica low-light/IR aug al 25%% sia su positivi che negativi diurni")
     p.add_argument("--patience", type=int, default=5)
     p.add_argument("--num-workers", type=int, default=2)
     p.add_argument("--seed", type=int, default=config.SEED)

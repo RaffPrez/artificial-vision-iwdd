@@ -342,6 +342,7 @@ def _load_dataloaders(
             pos_per_video=args.pos_per_video,
             teacher_chunks=teacher_chunks,
             kd_alpha=args.kd_alpha,
+            balanced_night_aug=args.balanced_night_aug,
         )
         print(f"[Full-Train] Uso tutti i {len(records)} video di dataset/train/ (nessun holdout, val/ intoccato).")
         train_loader = DataLoader(
@@ -367,6 +368,7 @@ def _load_dataloaders(
         pos_per_video=args.pos_per_video,
         teacher_chunks=teacher_chunks,
         kd_alpha=args.kd_alpha,
+        balanced_night_aug=args.balanced_night_aug,
     )
 
 
@@ -420,6 +422,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--teacher-weights", type=float, nargs="+", default=None, help="Pesi del teacher (default uguali)")
     parser.add_argument("--kd-alpha", type=float, default=0.0, help="Peso soft-target del teacher in [0, 1] (es. 0.4)")
     parser.add_argument("--kd-temp", type=float, default=1.0, help="Temperatura sui logit del teacher (es. 1.5)")
+    parser.add_argument("--balanced-night-aug", action="store_true", help="Applica low-light/IR aug al 25%% sia su positivi che negativi diurni")
     parser.add_argument("--full-train", action="store_true", help="Addestra su 100% di dataset/train/ (400 video, val_loader=None)")
     parser.add_argument("--s3d-weights", type=Path, default=config.WEIGHTS_DIR / "s3d_v2.pt", help="Checkpoint s3d v2 per dual_s3d_r2p1d")
     parser.add_argument("--r2p1d-weights", type=Path, default=config.WEIGHTS_DIR / "r2plus1d_v2.pt", help="Checkpoint r2plus1d v2 per dual_s3d_r2p1d")
