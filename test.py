@@ -20,7 +20,12 @@ import config
 from src.detector_tracker import ActorDetectorTracker, TrackedObject
 from src.model import load_checkpoint
 from src.postprocess import ChunkDecision, OnlineDumpingPostprocessor
-from src.tta_zoom import combine_tta_zoom_prob, predict_chunk_tta_zoom
+from src.tta_zoom import (
+    combine_tta_zoom_prob,
+    compute_chunk_luma_chroma,
+    is_low_light_or_ir_chunk,
+    predict_chunk_tta_zoom,
+)
 
 
 def resolve_action_weights(weights_arg: str | Path | None) -> Path:
@@ -118,6 +123,9 @@ def analyze_video_streaming(
     tta_zoom_only_first: bool = False,
     zoom_frac: float = 0.55,
     zoom_gate: float = 8.0,
+    luma_gate: float = 0.0,
+    chroma_gate: float = 0.0,
+    night_skip_tta: bool = False,
 ) -> tuple[int | None, list[ChunkDecision]]:
     """Elabora un video frame-by-frame in streaming (singolo modello o ensemble, RAM/VRAM costanti)."""
     postprocessor.reset()
@@ -189,20 +197,43 @@ def analyze_video_streaming(
                 if pad_short:
                     while len(orig_frames) < clip_len:
                         orig_frames.append(orig_frames[-1])
-                pf, pfl, pz, peak = predict_chunk_tta_zoom(
-                    m,
-                    orig_frames,
-                    img_size=sz,
-                    mean_t=m_mean_t,
-                    std_t=m_std_t,
-                    device=device,
-                    zoom_frac=zoom_frac,
-                )
-                prob = combine_tta_zoom_prob(
-                    pf, pfl, pz, peak, zoom_weight=tta_zoom_weight, zoom_gate=zoom_gate
-                )
-                prob_sum += weight * prob
-                continue
+                mean_luma: float | None = None
+                mean_chroma: float | None = None
+                is_dark_ir = False
+                if float(luma_gate) > 0.0 or float(chroma_gate) > 0.0:
+                    mean_luma, mean_chroma = compute_chunk_luma_chroma(orig_frames)
+                    is_dark_ir = is_low_light_or_ir_chunk(
+                        mean_luma,
+                        mean_chroma,
+                        luma_gate=luma_gate,
+                        chroma_gate=chroma_gate,
+                    )
+                if not (is_dark_ir and night_skip_tta):
+                    pf, pfl, pz, peak = predict_chunk_tta_zoom(
+                        m,
+                        orig_frames,
+                        img_size=sz,
+                        mean_t=m_mean_t,
+                        std_t=m_std_t,
+                        device=device,
+                        zoom_frac=zoom_frac,
+                        skip_zoom=is_dark_ir,
+                    )
+                    prob = combine_tta_zoom_prob(
+                        pf,
+                        pfl,
+                        pz,
+                        peak,
+                        zoom_weight=tta_zoom_weight,
+                        zoom_gate=zoom_gate,
+                        mean_luma=mean_luma,
+                        luma_gate=luma_gate,
+                        mean_chroma=mean_chroma,
+                        chroma_gate=chroma_gate,
+                        night_skip_tta=night_skip_tta,
+                    )
+                    prob_sum += weight * prob
+                    continue
             frames = list(frame_buffers[sz])
             if pad_short:
                 while len(frames) < clip_len:
@@ -376,6 +407,23 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--zoom-frac", type=float, default=0.55)
     parser.add_argument("--zoom-gate", type=float, default=8.0)
+    parser.add_argument(
+        "--luma-gate",
+        type=float,
+        default=0.0,
+        help="Soglia luminanza media [0-255] sotto cui disabilitare Motion-Zoom 2x (0=off, es. 65)",
+    )
+    parser.add_argument(
+        "--chroma-gate",
+        type=float,
+        default=0.0,
+        help="Soglia croma medio [0-255] sotto cui disabilitare Motion-Zoom 2x su camere IR/B&N (0=off, es. 3.0)",
+    )
+    parser.add_argument(
+        "--night-skip-tta",
+        action="store_true",
+        help="Con --luma-gate/--chroma-gate, sui chunk bui/IR usa p_full puro invece di Flip-TTA",
+    )
     parser.add_argument("--verbose", action="store_true", help="Stampa punteggi chunk per chunk")
     return parser.parse_args()
 
@@ -446,6 +494,9 @@ def main() -> None:
             tta_zoom_only_first=args.tta_zoom_only_first,
             zoom_frac=args.zoom_frac,
             zoom_gate=args.zoom_gate,
+            luma_gate=args.luma_gate,
+            chroma_gate=args.chroma_gate,
+            night_skip_tta=args.night_skip_tta,
         )
         out_txt = results_dir / f"{video_path.stem}.txt"
         with out_txt.open("w", encoding="utf-8") as f:

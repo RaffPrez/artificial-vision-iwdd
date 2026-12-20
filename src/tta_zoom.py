@@ -22,6 +22,43 @@ def _clip_to_tensor(
     return tensor.unsqueeze(0).to(device, non_blocking=(device.type == "cuda"))
 
 
+def compute_chunk_luma_chroma(frames_rgb: Sequence[np.ndarray]) -> tuple[float, float]:
+    """Calcola luminanza e croma medi [0-255] sui frame RGB del chunk (100% causale)."""
+    if not frames_rgb:
+        raise ValueError("frames_rgb non puo' essere vuoto.")
+
+    luma_sum = 0.0
+    chroma_sum = 0.0
+    for fr in frames_rgb:
+        h, w = fr.shape[:2]
+        if w > 160:
+            sh = max(16, int(round(h * 160.0 / max(1, w))))
+            small = cv2.resize(fr, (160, sh), interpolation=cv2.INTER_AREA)
+        else:
+            small = fr
+        arr = small.astype(np.float32)
+        r, g, b = arr[..., 0], arr[..., 1], arr[..., 2]
+        luma_sum += float((0.299 * r + 0.587 * g + 0.114 * b).mean())
+        chroma_sum += float((np.abs(r - g) + np.abs(g - b) + np.abs(r - b)).mean() / 3.0)
+
+    n = float(len(frames_rgb))
+    return luma_sum / n, chroma_sum / n
+
+
+def is_low_light_or_ir_chunk(
+    mean_luma: float | None,
+    mean_chroma: float | None,
+    luma_gate: float = 0.0,
+    chroma_gate: float = 0.0,
+) -> bool:
+    """Ritorna True se il chunk e' buio (low-light) o monocromatico/IR."""
+    if mean_luma is not None and float(luma_gate) > 0.0 and float(mean_luma) < float(luma_gate):
+        return True
+    if mean_chroma is not None and float(chroma_gate) > 0.0 and float(mean_chroma) < float(chroma_gate):
+        return True
+    return False
+
+
 def combine_tta_zoom_prob(
     p_full: float,
     p_flip: float,
@@ -29,8 +66,17 @@ def combine_tta_zoom_prob(
     motion_peak: float,
     zoom_weight: float = 0.25,
     zoom_gate: float = 8.0,
+    mean_luma: float | None = None,
+    luma_gate: float = 0.0,
+    mean_chroma: float | None = None,
+    chroma_gate: float = 0.0,
+    night_skip_tta: bool = False,
 ) -> float:
-    """Combina Flip-TTA e Motion-Zoom 2x (applica lo zoom solo se il movimento supera `zoom_gate`)."""
+    """Combina Flip-TTA e Motion-Zoom 2x (disabilita zoom su scene buie/IR se gated)."""
+    if is_low_light_or_ir_chunk(
+        mean_luma, mean_chroma, luma_gate=luma_gate, chroma_gate=chroma_gate
+    ):
+        return float(p_full) if night_skip_tta else 0.5 * (float(p_full) + float(p_flip))
     p_tta = 0.5 * (float(p_full) + float(p_flip))
     if float(zoom_weight) <= 0.0 or float(motion_peak) < float(zoom_gate):
         return p_tta
@@ -117,23 +163,30 @@ def predict_chunk_tta_zoom(
     device: torch.device,
     zoom_frac: float = 0.55,
     min_motion: float = 5.0,
+    skip_zoom: bool = False,
 ) -> tuple[float, float, float, float]:
-    """Esegue un forward batchato [full, hflip(full), motion_zoom] sullo stesso modello."""
+    """Esegue un forward batchato [full, hflip(full), motion_zoom] (o solo [full, hflip] se skip_zoom)."""
     full_clip = [
         cv2.resize(fr, (img_size, img_size), interpolation=cv2.INTER_AREA)
         for fr in frames_orig_rgb
     ]
+    full_t = _clip_to_tensor(full_clip, mean_t, std_t, device)
+    flip_t = torch.flip(full_t, dims=[-1])
+
+    use_amp = device.type == "cuda"
+    if skip_zoom:
+        batch = torch.cat([full_t, flip_t], dim=0)
+        with torch.inference_mode(), torch.amp.autocast(device_type=device.type, enabled=use_amp):
+            probs = torch.sigmoid(model(batch)).reshape(-1).detach().cpu().tolist()
+        return float(probs[0]), float(probs[1]), float(probs[0]), 0.0
+
     box, peak = compute_motion_crop_box(
         frames_orig_rgb, zoom_frac=zoom_frac, min_motion=min_motion
     )
     zoom_clip = crop_and_resize_clip(frames_orig_rgb, box, img_size=img_size)
-
-    full_t = _clip_to_tensor(full_clip, mean_t, std_t, device)
     zoom_t = _clip_to_tensor(zoom_clip, mean_t, std_t, device)
-    flip_t = torch.flip(full_t, dims=[-1])
     batch = torch.cat([full_t, flip_t, zoom_t], dim=0)
 
-    use_amp = device.type == "cuda"
     with torch.inference_mode(), torch.amp.autocast(device_type=device.type, enabled=use_amp):
         probs = torch.sigmoid(model(batch)).reshape(-1).detach().cpu().tolist()
 
