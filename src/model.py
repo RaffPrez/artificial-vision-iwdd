@@ -1,11 +1,12 @@
 """Factory modelli di Action Recognition, fine-tuning a 2 stadi e checkpoint offline.
 
 Supporta: r2plus1d_18, s3d, mc3_18, r3d_18, mvit_v2_s, swin3d_t, swin3d_s, swin3d_b,
-dual_s3d_r2p1d, videomae_large_k400, videomae_base_ssv2.
+dual_s3d_r2p1d, videomae_large_k400, videomae_base_ssv2, vjepa2_vitl_ssv2.
 """
 
 from __future__ import annotations
 
+import inspect
 import math
 from dataclasses import dataclass
 from pathlib import Path
@@ -142,6 +143,16 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         std=IMAGENET_STD,
         family="videomae",
         hf_repo="MCG-NJU/videomae-base-finetuned-ssv2",
+    ),
+    "vjepa2_vitl_ssv2": ModelSpec(
+        builder=None,
+        weights=None,
+        head_attr="head",
+        img_size=256,
+        mean=IMAGENET_MEAN,
+        std=IMAGENET_STD,
+        family="vjepa2",
+        hf_repo="facebook/vjepa2-vitl-fpc16-256-ssv2",
     ),
 }
 
@@ -392,18 +403,60 @@ def _default_videomae_config_dict(model_name: str) -> dict[str, Any]:
     }
 
 
+def _set_hf_grad_checkpointing(module: nn.Module | None, enabled: bool) -> None:
+    """Abilita/disabilita gradient checkpointing non-reentrant su encoder HF (safe con blocchi congelati)."""
+    if module is None:
+        return
+    if enabled and hasattr(module, "gradient_checkpointing_enable"):
+        try:
+            module.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        except TypeError:
+            module.gradient_checkpointing_enable()
+    elif (not enabled) and hasattr(module, "gradient_checkpointing_disable"):
+        module.gradient_checkpointing_disable()
+
+
 def _set_videomae_grad_checkpointing(model: nn.Module, enabled: bool) -> None:
     """Abilita/disabilita gradient checkpointing non-reentrant su VideoMAE (safe con blocchi parzialmente congelati)."""
-    enc = getattr(model, "videomae", None)
-    if enc is None:
-        return
-    if enabled and hasattr(enc, "gradient_checkpointing_enable"):
-        try:
-            enc.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-        except TypeError:
-            enc.gradient_checkpointing_enable()
-    elif (not enabled) and hasattr(enc, "gradient_checkpointing_disable"):
-        enc.gradient_checkpointing_disable()
+    _set_hf_grad_checkpointing(getattr(model, "videomae", None), enabled)
+
+
+def _set_vjepa2_grad_checkpointing(model: nn.Module, enabled: bool) -> None:
+    """Abilita/disabilita gradient checkpointing non-reentrant su V-JEPA 2."""
+    _set_hf_grad_checkpointing(getattr(model, "vjepa2", None), enabled)
+
+
+def _default_vjepa2_config_dict(model_name: str) -> dict[str, Any]:
+    """Configurazione di fallback offline per V-JEPA 2 ViT-Large (16x256x256)."""
+    _ = model_name
+    return {
+        "model_type": "vjepa2",
+        "hidden_size": 1024,
+        "num_hidden_layers": 24,
+        "num_attention_heads": 16,
+        "crop_size": 256,
+        "frames_per_clip": 16,
+        "num_labels": 1,
+    }
+
+
+def _vjepa2_encoder_layers(model: nn.Module) -> nn.ModuleList:
+    """Restituisce i layer dell'encoder V-JEPA 2 gestendo varianti `.layer` / `.layers`."""
+    encoder = getattr(getattr(model, "vjepa2", None), "encoder", None)
+    layers = getattr(encoder, "layer", None)
+    if layers is None:
+        layers = getattr(encoder, "layers", None)
+    return layers if layers is not None else nn.ModuleList()
+
+
+def _vjepa2_encoder_layernorm(model: nn.Module) -> nn.Module | None:
+    """Restituisce la layernorm finale dell'encoder V-JEPA 2 se presente."""
+    vjepa2 = getattr(model, "vjepa2", None)
+    encoder = getattr(vjepa2, "encoder", None)
+    ln = getattr(encoder, "layernorm", None)
+    if ln is None:
+        ln = getattr(vjepa2, "layernorm", None)
+    return ln
 
 
 class VideoMAEActionModel(nn.Module):
@@ -483,6 +536,99 @@ class VideoMAEActionModel(nn.Module):
         return self.head(self.extract_features(x))
 
 
+class VJEPA2ActionModel(nn.Module):
+    """Wrapper per V-JEPA 2 (HuggingFace) compatibile con pipeline 5D (B, 3, T, H, W) e checkpoint offline."""
+
+    def __init__(
+        self,
+        model_name: str,
+        hf_repo: str | None,
+        pretrained: bool = True,
+        num_classes: int = 1,
+        dropout: float = 0.3,
+        hf_config: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__()
+        try:
+            from transformers import VJEPA2Config, VJEPA2ForVideoClassification
+        except ImportError as exc:
+            raise ImportError(
+                "Pacchetto `transformers` aggiornato (>=4.53) richiesto per V-JEPA 2. "
+                "Installalo con: pip install -U transformers"
+            ) from exc
+
+        self.model_name = model_name
+        self.hf_repo = hf_repo
+
+        if pretrained:
+            if not hf_repo:
+                raise ValueError(f"hf_repo mancante per il modello pretrained '{model_name}'.")
+            hf_cls = VJEPA2ForVideoClassification.from_pretrained(hf_repo)
+        else:
+            cfg_dict = dict(hf_config) if hf_config is not None else _default_vjepa2_config_dict(model_name)
+            cfg = VJEPA2Config.from_dict(cfg_dict)
+            hf_cls = VJEPA2ForVideoClassification(cfg)
+
+        self.vjepa2 = hf_cls.vjepa2
+        self.pooler = hf_cls.pooler
+
+        params = inspect.signature(self.vjepa2.forward).parameters
+        self._use_videos_kwarg = "pixel_values_videos" in params
+        self._supports_skip_predictor = "skip_predictor" in params
+
+        self.hidden_size = int(self.vjepa2.config.hidden_size)
+        self.head = nn.Sequential(
+            nn.Dropout(p=dropout),
+            nn.Linear(self.hidden_size, num_classes),
+        )
+
+    def train(self, mode: bool = True) -> "VJEPA2ActionModel":
+        """Mantiene in eval() encoder, embeddings, pooler e blocchi congelati."""
+        super().train(mode)
+        if mode:
+            _freeze_eval_if_no_grad(self.vjepa2)
+            _freeze_eval_if_no_grad(self.pooler)
+            emb = getattr(self.vjepa2, "embeddings", None)
+            if emb is not None:
+                _freeze_eval_if_no_grad(emb)
+            encoder = getattr(self.vjepa2, "encoder", None)
+            enc_emb = getattr(encoder, "embeddings", None)
+            if enc_emb is not None:
+                _freeze_eval_if_no_grad(enc_emb)
+            for block in _vjepa2_encoder_layers(self):
+                _freeze_eval_if_no_grad(block)
+        return self
+
+    def extract_features(self, x: torch.Tensor) -> torch.Tensor:
+        """Estrae il vettore di feature (B, hidden_size) da tensore (B, 3, T, H, W)."""
+        pixel_values = x.permute(0, 2, 1, 3, 4).contiguous()
+        enc_grad = torch.is_grad_enabled() and (
+            x.requires_grad or any(p.requires_grad for p in self.vjepa2.parameters())
+        )
+        kwargs: dict[str, Any] = {}
+        if self._use_videos_kwarg:
+            kwargs["pixel_values_videos"] = pixel_values
+        else:
+            kwargs["pixel_values"] = pixel_values
+        if self._supports_skip_predictor:
+            kwargs["skip_predictor"] = True
+        with torch.set_grad_enabled(enc_grad):
+            outputs = self.vjepa2(**kwargs)
+        seq = outputs.last_hidden_state if hasattr(outputs, "last_hidden_state") else outputs[0]
+
+        pooler_grad = torch.is_grad_enabled() and (
+            enc_grad or any(p.requires_grad for p in self.pooler.parameters())
+        )
+        with torch.set_grad_enabled(pooler_grad):
+            pooled = self.pooler(seq)
+        if pooled.ndim == 3:
+            pooled = pooled.squeeze(1) if pooled.size(1) == 1 else pooled.mean(dim=1)
+        return pooled
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.head(self.extract_features(x))
+
+
 def get_model_spec(name: str) -> ModelSpec:
     """Restituisce le specifiche di default (input size, mean, std) per il modello."""
     if name not in MODEL_REGISTRY:
@@ -529,7 +675,7 @@ def get_feature_dim(model: nn.Module, model_name: str) -> int:
         return int(model.classifier[1].in_channels)
     if spec.family == "video_resnet":
         return int(model.fc[1].in_features)
-    if spec.family in ("mvit", "swin3d", "videomae"):
+    if spec.family in ("mvit", "swin3d", "videomae", "vjepa2"):
         return int(model.head[1].in_features)
     raise ValueError(f"Estrazione feature non supportata per la famiglia '{spec.family}'.")
 
@@ -568,7 +714,7 @@ def extract_features_and_logit(
         h = h.permute(0, 4, 1, 2, 3)
         feat = torch.flatten(model.avgpool(h), 1)
         return feat, model.head(feat)
-    if spec.family == "videomae":
+    if spec.family in ("videomae", "vjepa2"):
         feat = model.extract_features(x)
         return feat, model.head(feat)
     raise ValueError(f"Estrazione feature non supportata per la famiglia '{spec.family}'.")
@@ -608,6 +754,15 @@ def build_action_model(
             dropout=dropout,
             hf_config=hf_config,
         )
+    if spec.family == "vjepa2":
+        return VJEPA2ActionModel(
+            model_name=name,
+            hf_repo=spec.hf_repo,
+            pretrained=pretrained,
+            num_classes=num_classes,
+            dropout=dropout,
+            hf_config=hf_config,
+        )
     weights = spec.weights if pretrained else None
     model = spec.builder(weights=weights)
     _replace_head(model, spec, num_classes=num_classes, dropout=dropout)
@@ -638,6 +793,8 @@ def set_trainable_stage(
         _set_module_grad(model, True)
         if spec.family == "videomae":
             _set_videomae_grad_checkpointing(model, True)
+        elif spec.family == "vjepa2":
+            _set_vjepa2_grad_checkpointing(model, True)
         return
 
     if stage not in ("head", "partial"):
@@ -653,6 +810,8 @@ def set_trainable_stage(
     if stage == "head":
         if spec.family == "videomae":
             _set_videomae_grad_checkpointing(model, False)
+        elif spec.family == "vjepa2":
+            _set_vjepa2_grad_checkpointing(model, False)
         return
 
     if spec.family == "video_resnet":
@@ -698,6 +857,20 @@ def set_trainable_stage(
         if getattr(model.videomae, "layernorm", None) is not None:
             _set_module_grad(model.videomae.layernorm, True)
         _set_videomae_grad_checkpointing(model, True)
+    elif spec.family == "vjepa2":
+        _set_module_grad(model.pooler, True)
+        layers = _vjepa2_encoder_layers(model)
+        n_req = 4 if unfreeze_blocks is None else max(0, int(unfreeze_blocks))
+        if n_req > 0 and len(layers) > 0:
+            n_unfreeze = min(n_req, len(layers))
+            for block in layers[-n_unfreeze:]:
+                _set_module_grad(block, True)
+            ln = _vjepa2_encoder_layernorm(model)
+            if ln is not None:
+                _set_module_grad(ln, True)
+            _set_vjepa2_grad_checkpointing(model, True)
+        else:
+            _set_vjepa2_grad_checkpointing(model, False)
 
 
 def get_optimizer_param_groups(
@@ -711,8 +884,13 @@ def get_optimizer_param_groups(
     """Costruisce i param_groups per AdamW con LR differenziato backbone/testa (e opzionale LLRD)."""
     spec = get_model_spec(model_name)
     head_prefix = f"{spec.head_attr}."
-    use_llrd = spec.family == "videomae" and 0.0 < float(layer_decay) < 1.0
-    n_layers = len(model.videomae.encoder.layer) if use_llrd else 0
+    use_llrd = spec.family in ("videomae", "vjepa2") and 0.0 < float(layer_decay) < 1.0
+    if not use_llrd:
+        n_layers = 0
+    elif spec.family == "videomae":
+        n_layers = len(model.videomae.encoder.layer)
+    else:
+        n_layers = len(_vjepa2_encoder_layers(model))
 
     buckets: dict[tuple[float, float], list[nn.Parameter]] = {}
     for param_name, param in model.named_parameters():
@@ -725,12 +903,31 @@ def get_optimizer_param_groups(
         )
         if is_head:
             lr = head_lr
-        elif use_llrd and param_name.startswith("videomae.encoder.layer."):
+        elif spec.family == "vjepa2" and param_name.startswith("pooler."):
+            lr = float(backbone_lr)
+        elif use_llrd and spec.family == "videomae" and param_name.startswith("videomae.encoder.layer."):
             layer_idx = int(param_name.split(".")[3])
             depth = max(0, (n_layers - 1) - layer_idx)
             lr = float(backbone_lr) * (float(layer_decay) ** depth)
-        elif use_llrd and param_name.startswith("videomae.embeddings."):
+        elif use_llrd and spec.family == "videomae" and param_name.startswith("videomae.embeddings."):
             lr = float(backbone_lr) * (float(layer_decay) ** n_layers)
+        elif use_llrd and spec.family == "vjepa2" and (
+            param_name.startswith("vjepa2.encoder.layer.")
+            or param_name.startswith("vjepa2.encoder.layers.")
+        ):
+            layer_idx = int(param_name.split(".")[3])
+            depth = max(0, (n_layers - 1) - layer_idx) + 1
+            lr = float(backbone_lr) * (float(layer_decay) ** depth)
+        elif use_llrd and spec.family == "vjepa2" and (
+            param_name.startswith("vjepa2.encoder.layernorm.")
+            or param_name.startswith("vjepa2.layernorm.")
+        ):
+            lr = float(backbone_lr) * float(layer_decay)
+        elif use_llrd and spec.family == "vjepa2" and (
+            param_name.startswith("vjepa2.encoder.embeddings.")
+            or param_name.startswith("vjepa2.embeddings.")
+        ):
+            lr = float(backbone_lr) * (float(layer_decay) ** (n_layers + 1))
         else:
             lr = float(backbone_lr)
         # Bias e parametri di normalizzazione (1D) senza weight decay
@@ -788,6 +985,8 @@ def save_checkpoint(
     base = getattr(model, "backbone", model)
     if hasattr(base, "videomae") and hasattr(base.videomae, "config"):
         payload["hf_config"] = _sanitize_for_checkpoint(base.videomae.config.to_dict())
+    elif hasattr(base, "vjepa2") and hasattr(base.vjepa2, "config"):
+        payload["hf_config"] = _sanitize_for_checkpoint(base.vjepa2.config.to_dict())
     if extra:
         payload["extra"] = _sanitize_for_checkpoint(extra)
     torch.save(payload, out_path)
