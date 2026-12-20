@@ -88,6 +88,9 @@ def _predict_chunk_prob(
 ) -> float:
     """Esegue un forward causale singolo sul chunk di 16 frame."""
     x = _clip_to_tensor(frames_rgb, mean_t, std_t, device)
+    first_param = next(model.parameters(), None)
+    if first_param is not None and first_param.is_floating_point() and x.dtype != first_param.dtype:
+        x = x.to(dtype=first_param.dtype)
     use_amp = device.type == "cuda"
     with torch.inference_mode(), torch.amp.autocast(device_type=device.type, enabled=use_amp):
         if hasattr(model, "forward_stream_chunk"):
@@ -424,6 +427,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Con --luma-gate/--chroma-gate, sui chunk bui/IR usa p_full puro invece di Flip-TTA",
     )
+    parser.add_argument(
+        "--fp16",
+        action="store_true",
+        help="Carica i checkpoint in float16 su CUDA per dimezzare la VRAM di inferenza (es. V-JEPA 2)",
+    )
     parser.add_argument("--verbose", action="store_true", help="Stampa punteggi chunk per chunk")
     return parser.parse_args()
 
@@ -450,7 +458,7 @@ def main() -> None:
 
     loaded_ensemble: list[tuple[torch.nn.Module, dict[str, Any], float]] = []
     for wp, ew in zip(weights_paths, ens_weights):
-        m, m_meta = load_checkpoint(wp, device=device)
+        m, m_meta = load_checkpoint(wp, device=device, half=args.fp16)
         loaded_ensemble.append((m, m_meta, ew))
 
     model, meta = loaded_ensemble[0][0], loaded_ensemble[0][1]

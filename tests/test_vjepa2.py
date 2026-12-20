@@ -242,9 +242,15 @@ class TestVJEPA2Support(unittest.TestCase):
                 fake_tf.VJEPA2ForVideoClassification.from_pretrained = classmethod(_forbid_download)
                 reloaded, meta = load_checkpoint(ckpt_path, device="cpu")
                 self.assertIn("hf_config", meta)
+                self.assertNotIn("state_dict", meta)
                 with torch.inference_mode():
                     out_reload = reloaded(x)
                 self.assertTrue(torch.allclose(direct, out_reload, atol=1e-6))
+
+                # Verifica che half=True su CPU resti in float32 senza errori
+                reloaded_h, meta_h = load_checkpoint(ckpt_path, device="cpu", half=True)
+                self.assertNotIn("state_dict", meta_h)
+                self.assertEqual(next(reloaded_h.parameters()).dtype, torch.float32)
 
 
 if __name__ == "__main__":

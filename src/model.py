@@ -996,9 +996,12 @@ def save_checkpoint(
 def load_checkpoint(
     path: str | Path,
     device: str | torch.device = "cpu",
+    half: bool = False,
 ) -> tuple[nn.Module, dict[str, Any]]:
-    """Carica un checkpoint locale costruendo il modello con weights=None (offline)."""
-    ckpt = torch.load(Path(path), map_location=device, weights_only=False)
+    """Carica un checkpoint locale costruendo il modello su CPU con weights=None (offline, zero doppio picco VRAM)."""
+    target_device = torch.device(device)
+    ckpt = torch.load(Path(path), map_location="cpu", weights_only=False)
+    state_dict = ckpt.pop("state_dict")
     model_name = ckpt["model_name"]
     num_classes = int(ckpt.get("num_classes", 1))
     dropout = float(ckpt.get("dropout", 0.3))
@@ -1035,12 +1038,14 @@ def load_checkpoint(
             branch_dropout=branch_dropout,
             hf_config=hf_config,
         )
-    model.load_state_dict(ckpt["state_dict"])
-    model.to(device)
+    model.load_state_dict(state_dict)
+    del state_dict
+    if half and target_device.type == "cuda":
+        model.half()
+    model.to(target_device)
     model.eval()
 
-    meta = {k: v for k, v in ckpt.items() if k != "state_dict"}
-    return model, meta
+    return model, ckpt
 
 
 def count_parameters(model: nn.Module) -> tuple[int, int]:

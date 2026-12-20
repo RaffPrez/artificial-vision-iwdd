@@ -173,9 +173,12 @@ def predict_chunk_tta_zoom(
     full_t = _clip_to_tensor(full_clip, mean_t, std_t, device)
     flip_t = torch.flip(full_t, dims=[-1])
 
+    first_param = next(model.parameters(), None)
     use_amp = device.type == "cuda"
     if skip_zoom:
         batch = torch.cat([full_t, flip_t], dim=0)
+        if first_param is not None and first_param.is_floating_point() and batch.dtype != first_param.dtype:
+            batch = batch.to(dtype=first_param.dtype)
         with torch.inference_mode(), torch.amp.autocast(device_type=device.type, enabled=use_amp):
             probs = torch.sigmoid(model(batch)).reshape(-1).detach().cpu().tolist()
         return float(probs[0]), float(probs[1]), float(probs[0]), 0.0
@@ -186,6 +189,8 @@ def predict_chunk_tta_zoom(
     zoom_clip = crop_and_resize_clip(frames_orig_rgb, box, img_size=img_size)
     zoom_t = _clip_to_tensor(zoom_clip, mean_t, std_t, device)
     batch = torch.cat([full_t, flip_t, zoom_t], dim=0)
+    if first_param is not None and first_param.is_floating_point() and batch.dtype != first_param.dtype:
+        batch = batch.to(dtype=first_param.dtype)
 
     with torch.inference_mode(), torch.amp.autocast(device_type=device.type, enabled=use_amp):
         probs = torch.sigmoid(model(batch)).reshape(-1).detach().cpu().tolist()
