@@ -16,6 +16,7 @@ from typing import Any, Callable
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.utils.data import DataLoader, TensorDataset
 
 import config
@@ -27,6 +28,7 @@ from src.model import (
     get_model_spec,
     get_optimizer_param_groups,
     load_dual_fusion_backbones,
+    logits_to_dump_prob,
     save_checkpoint,
     set_trainable_stage,
 )
@@ -65,10 +67,13 @@ class ModelEMA:
 def _compute_binary_metrics(
     logits: torch.Tensor, targets: torch.Tensor, threshold: float = 0.5
 ) -> dict[str, float]:
-    """Calcola accuracy, precision, recall e F1 su batch/epoca binaria."""
-    probs = torch.sigmoid(logits)
+    """Calcola accuracy, precision, recall e F1 su batch/epoca binaria o 3-classi (p_dump=1-p_normal)."""
+    probs = logits_to_dump_prob(logits)
     preds = (probs >= threshold).long()
-    y_true = (targets >= 0.5).long()
+    if targets.ndim == 2 and targets.shape[-1] >= 2:
+        y_true = ((1.0 - targets[:, 0]) >= 0.5).long()
+    else:
+        y_true = (targets.reshape(-1) >= 0.5).long()
 
     tp = int(((preds == 1) & (y_true == 1)).sum().item())
     fp = int(((preds == 1) & (y_true == 0)).sum().item())
@@ -117,11 +122,20 @@ def _run_epoch(
     with context:
         for step_idx, (clips, labels) in enumerate(loader, 1):
             clips = clips.to(device, non_blocking=(device.type == "cuda"))
-            targets = labels.float().view(-1, 1).to(device, non_blocking=(device.type == "cuda"))
-            if is_train and label_smoothing > 0.0:
-                loss_targets = targets * (1.0 - label_smoothing) + 0.5 * label_smoothing
+            is_multiclass = labels.ndim == 2 and labels.shape[-1] >= 2
+            if is_multiclass:
+                targets = labels.float().to(device, non_blocking=(device.type == "cuda"))
+                if is_train and label_smoothing > 0.0:
+                    k_cls = float(targets.shape[-1])
+                    loss_targets = targets * (1.0 - label_smoothing) + (label_smoothing / k_cls)
+                else:
+                    loss_targets = targets
             else:
-                loss_targets = targets
+                targets = labels.float().view(-1, 1).to(device, non_blocking=(device.type == "cuda"))
+                if is_train and label_smoothing > 0.0:
+                    loss_targets = targets * (1.0 - label_smoothing) + 0.5 * label_smoothing
+                else:
+                    loss_targets = targets
 
             if is_train and mixup_alpha > 0.0 and clips.size(0) >= 2:
                 lam = float(torch.distributions.Beta(mixup_alpha, mixup_alpha).sample().item())
@@ -131,7 +145,11 @@ def _run_epoch(
 
             with torch.amp.autocast(device_type=device.type, enabled=use_amp):
                 logits = model(clips)
-                loss = criterion(logits, loss_targets)
+                if is_multiclass:
+                    log_probs = F.log_softmax(logits.float(), dim=-1)
+                    loss = -(loss_targets * log_probs).sum(dim=-1).mean()
+                else:
+                    loss = criterion(logits, loss_targets)
 
             if is_train:
                 assert optimizer is not None
@@ -319,11 +337,16 @@ def _load_dataloaders(
     teacher_chunks = None
     if args.teacher_dirs and args.kd_alpha > 0.0:
         teacher_chunks = dataset_mod.load_teacher_oof_chunks(
-            args.teacher_dirs, args.teacher_weights, kd_temp=args.kd_temp
+            args.teacher_dirs,
+            args.teacher_weights,
+            kd_temp=args.kd_temp,
+            use_tta_zoom=args.teacher_tta_zoom,
+            zoom_weight=args.teacher_zoom_weight,
         )
         print(
             f"[KD] Caricati soft target OOF per {len(teacher_chunks)} video da "
-            f"{[str(d) for d in args.teacher_dirs]} (alpha={args.kd_alpha}, T={args.kd_temp})"
+            f"{[str(d) for d in args.teacher_dirs]} (alpha={args.kd_alpha}, T={args.kd_temp}, "
+            f"tta_zoom={args.teacher_tta_zoom}, zw={args.teacher_zoom_weight})"
         )
 
     if args.full_train:
@@ -343,6 +366,9 @@ def _load_dataloaders(
             teacher_chunks=teacher_chunks,
             kd_alpha=args.kd_alpha,
             balanced_night_aug=args.balanced_night_aug,
+            num_classes=args.num_classes,
+            motion_crop_prob=args.motion_crop_prob,
+            boundary_hard_neg=args.boundary_hard_neg,
         )
         print(f"[Full-Train] Uso tutti i {len(records)} video di dataset/train/ (nessun holdout, val/ intoccato).")
         train_loader = DataLoader(
@@ -369,6 +395,9 @@ def _load_dataloaders(
         teacher_chunks=teacher_chunks,
         kd_alpha=args.kd_alpha,
         balanced_night_aug=args.balanced_night_aug,
+        num_classes=args.num_classes,
+        motion_crop_prob=args.motion_crop_prob,
+        boundary_hard_neg=args.boundary_hard_neg,
     )
 
 
@@ -414,6 +443,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--llrd", type=float, default=1.0, help="Layer-wise LR decay per VideoMAE (1.0=off, es. 0.75)")
     parser.add_argument("--warmup-epochs", type=int, default=0, help="Epoche di warmup lineare in Stage B (es. 2)")
     parser.add_argument("--dropout", type=float, default=0.3)
+    parser.add_argument("--num-classes", type=int, default=1, choices=[1, 3], help="1=binario, 3=normal/static/dynamic")
+    parser.add_argument("--motion-crop-prob", type=float, default=0.0, help="Probabilita' motion-crop 55%% in train (es. 0.25)")
+    parser.add_argument("--boundary-hard-neg", action="store_true", help="Concentra hard negatives nella fascia di avvicinamento pre-g")
+    parser.add_argument("--teacher-tta-zoom", action="store_true", help="Carica soft target KD da tta_zoom_fold*.json se presenti")
+    parser.add_argument("--teacher-zoom-weight", type=float, default=0.25, help="Peso zoom usato per i soft target KD del teacher")
     parser.add_argument("--label-smoothing", type=float, default=0.0, help="Label smoothing binario in training (es. 0.05 anti-overfit OOD)")
     parser.add_argument("--pos-per-video", type=int, default=1, help="Clip positive campionate per video positivo in train (es. 2 per bilanciare)")
     parser.add_argument("--mixup-alpha", type=float, default=0.0, help="Beta alpha per Video MixUp in Stage B (0=off, es. 0.2)")
@@ -460,7 +494,7 @@ def main() -> None:
     model = build_action_model(
         name=args.model,
         pretrained=(not args.no_pretrained) and (not is_dual_fusion),
-        num_classes=1,
+        num_classes=args.num_classes,
         dropout=args.dropout,
         fusion_dim=args.fusion_dim,
         branch_dropout=args.branch_dropout,
@@ -488,7 +522,7 @@ def main() -> None:
             out_path,
             model,
             model_name=args.model,
-            num_classes=1,
+            num_classes=args.num_classes,
             dropout=args.dropout,
             config_dict=cfg_snapshot,
             extra={"val_metrics": metrics, "dry_run": args.dry_run},
@@ -575,7 +609,7 @@ def main() -> None:
         out_path,
         model,
         model_name=args.model,
-        num_classes=1,
+        num_classes=args.num_classes,
         dropout=args.dropout,
         config_dict=cfg_snapshot,
         extra={"val_metrics": best_metrics, "dry_run": args.dry_run},

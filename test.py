@@ -18,7 +18,7 @@ import torch
 
 import config
 from src.detector_tracker import ActorDetectorTracker, TrackedObject
-from src.model import load_checkpoint
+from src.model import load_checkpoint, logits_to_dump_prob
 from src.postprocess import ChunkDecision, OnlineDumpingPostprocessor
 from src.tta_zoom import (
     combine_tta_zoom_prob,
@@ -97,7 +97,7 @@ def _predict_chunk_prob(
             logit = model.forward_stream_chunk(x)
         else:
             logit = model(x)
-        prob = torch.sigmoid(logit).reshape(-1)[0].item()
+        prob = logits_to_dump_prob(logit)[0].item()
     return float(prob)
 
 

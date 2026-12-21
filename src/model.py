@@ -1053,3 +1053,10 @@ def count_parameters(model: nn.Module) -> tuple[int, int]:
     total = sum(p.numel() for p in model.parameters())
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
     return trainable, total
+
+
+def logits_to_dump_prob(logits: torch.Tensor) -> torch.Tensor:
+    """Converte logits binari `(N, 1)` o 3-classi `(N, 3)` in probabilita' `p_dump` in `[0, 1]`."""
+    if logits.ndim == 2 and logits.shape[-1] >= 2:
+        return (1.0 - torch.softmax(logits.float(), dim=-1)[:, 0]).clamp(0.0, 1.0)
+    return torch.sigmoid(logits.reshape(-1).float())

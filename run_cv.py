@@ -126,6 +126,9 @@ def train_one_fold(
             teacher_chunks=teacher_chunks if is_train else None,
             kd_alpha=args.kd_alpha if is_train else 0.0,
             balanced_night_aug=args.balanced_night_aug if is_train else False,
+            num_classes=args.num_classes,
+            motion_crop_prob=args.motion_crop_prob if is_train else 0.0,
+            boundary_hard_neg=args.boundary_hard_neg if is_train else False,
         )
 
     pin = device.type == "cuda"
@@ -151,7 +154,7 @@ def train_one_fold(
     model = build_action_model(
         name=args.model,
         pretrained=not args.no_pretrained,
-        num_classes=1,
+        num_classes=args.num_classes,
         dropout=args.dropout,
     ).to(device)
     criterion = nn.BCEWithLogitsLoss()
@@ -168,7 +171,7 @@ def train_one_fold(
 
     def _save_best(metrics: dict[str, float]) -> None:
         save_checkpoint(
-            ckpt_path, model, model_name=args.model, num_classes=1, dropout=args.dropout,
+            ckpt_path, model, model_name=args.model, num_classes=args.num_classes, dropout=args.dropout,
             config_dict=cfg_snapshot, extra={"cv_fold": fold_idx, "inner_val_metrics": metrics},
         )
 
@@ -376,6 +379,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--llrd", type=float, default=1.0)
     p.add_argument("--warmup-epochs", type=int, default=0)
     p.add_argument("--dropout", type=float, default=0.3)
+    p.add_argument("--num-classes", type=int, default=1, choices=[1, 3], help="1=binario, 3=normal/static/dynamic")
+    p.add_argument("--motion-crop-prob", type=float, default=0.0, help="Probabilita' motion-crop 55%% in train (es. 0.25)")
+    p.add_argument("--boundary-hard-neg", action="store_true", help="Concentra hard negatives nella fascia di avvicinamento pre-g")
+    p.add_argument("--teacher-tta-zoom", action="store_true", help="Carica soft target KD da tta_zoom_fold*.json se presenti")
+    p.add_argument("--teacher-zoom-weight", type=float, default=0.25, help="Peso zoom usato per i soft target KD del teacher")
     p.add_argument("--label-smoothing", type=float, default=0.0)
     p.add_argument("--pos-per-video", type=int, default=1)
     p.add_argument("--mixup-alpha", type=float, default=0.0)
@@ -419,11 +427,16 @@ def main() -> None:
     teacher_chunks: Chunks | None = None
     if args.teacher_dirs and args.kd_alpha > 0.0:
         teacher_chunks = load_teacher_oof_chunks(
-            args.teacher_dirs, args.teacher_weights, kd_temp=args.kd_temp
+            args.teacher_dirs,
+            args.teacher_weights,
+            kd_temp=args.kd_temp,
+            use_tta_zoom=args.teacher_tta_zoom,
+            zoom_weight=args.teacher_zoom_weight,
         )
         print(
             f"[KD] Caricati soft target OOF per {len(teacher_chunks)} video da "
-            f"{[str(d) for d in args.teacher_dirs]} (alpha={args.kd_alpha}, T={args.kd_temp})"
+            f"{[str(d) for d in args.teacher_dirs]} (alpha={args.kd_alpha}, T={args.kd_temp}, "
+            f"tta_zoom={args.teacher_tta_zoom}, zw={args.teacher_zoom_weight})"
         )
 
     fold_ids = args.run_folds if args.run_folds is not None else list(range(args.folds))

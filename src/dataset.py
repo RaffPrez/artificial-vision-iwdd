@@ -44,6 +44,16 @@ class ClipSample:
     label: float
     kind: str  # "pos" | "hard_neg" | "normal"
     fixed_t_start: float | None = None
+    class_id: int = 0  # 0=normal, 1=static dumping, 2=dynamic dumping
+
+
+def _event_type_to_class_id(event_type: str) -> int:
+    ev = str(event_type).lower()
+    if "static" in ev:
+        return 1
+    if "dynamic" in ev:
+        return 2
+    return 0
 
 
 def load_video_records(split_dir: Path = config.TRAIN_DIR) -> list[VideoRecord]:
@@ -254,7 +264,12 @@ def _ensure_cached_video(
     return cache_path
 
 
-def _sample_t_start(sample: ClipSample, deterministic: bool, rng: random.Random) -> float:
+def _sample_t_start(
+    sample: ClipSample,
+    deterministic: bool,
+    rng: random.Random,
+    boundary_hard_neg: bool = False,
+) -> float:
     """Determina l'istante di inizio t_start (in secondi) in base alle regole di config.py."""
     if sample.fixed_t_start is not None:
         return sample.fixed_t_start
@@ -275,6 +290,9 @@ def _sample_t_start(sample: ClipSample, deterministic: bool, rng: random.Random)
         max_start = max(0.0, max_end - clip_sec)
         if deterministic:
             return 0.5 * max_start
+        if boundary_hard_neg and rng.random() < 0.65:
+            lo_b = max(0.0, max_start - 4.0)
+            return rng.uniform(lo_b, max_start)
         return rng.uniform(0.0, max_start)
 
     # Video normal
@@ -294,18 +312,19 @@ def _build_clip_samples(
     n_pos_clips = max(1, int(pos_per_video)) if is_train else 1
     for rec in records:
         if rec.is_positive:
+            cid = _event_type_to_class_id(rec.event_type) or 1
             for _ in range(n_pos_clips):
-                samples.append(ClipSample(record=rec, label=1.0, kind="pos"))
+                samples.append(ClipSample(record=rec, label=1.0, kind="pos", class_id=cid))
             pre_len = rec.onset - config.NEG_END_BEFORE
             if include_hard_negatives and pre_len >= config.CLIP_SEC:
                 if is_train and pre_len >= 2.5 * config.CLIP_SEC and max_hn >= 2:
                     # 2 finestre pre-g sui video positivi lunghi (es. g >= 8.5s)
-                    samples.append(ClipSample(record=rec, label=0.0, kind="hard_neg"))
-                    samples.append(ClipSample(record=rec, label=0.0, kind="hard_neg"))
+                    samples.append(ClipSample(record=rec, label=0.0, kind="hard_neg", class_id=0))
+                    samples.append(ClipSample(record=rec, label=0.0, kind="hard_neg", class_id=0))
                 else:
-                    samples.append(ClipSample(record=rec, label=0.0, kind="hard_neg"))
+                    samples.append(ClipSample(record=rec, label=0.0, kind="hard_neg", class_id=0))
         else:
-            samples.append(ClipSample(record=rec, label=0.0, kind="normal"))
+            samples.append(ClipSample(record=rec, label=0.0, kind="normal", class_id=0))
     return samples
 
 
@@ -338,6 +357,9 @@ def load_teacher_oof_chunks(
     teacher_dirs: Sequence[Path | str],
     teacher_weights: Sequence[float] | None = None,
     kd_temp: float = 1.0,
+    use_tta_zoom: bool = False,
+    zoom_weight: float = 0.25,
+    zoom_gate: float = 8.0,
 ) -> dict[str, list[tuple[float, float, float]]]:
     """Carica e combina le probabilita' OOF da una o piu' cartelle CV (zero leakage)."""
     dirs = [Path(d) for d in teacher_dirs]
@@ -356,8 +378,39 @@ def load_teacher_oof_chunks(
     per_teacher: list[dict[str, list[tuple[float, float, float]]]] = []
     for d in dirs:
         feat_file = d / "oof_features.pt"
+        tz_jsons = sorted(d.glob("tta_zoom_fold*.json")) if use_tta_zoom else []
         t_map: dict[str, list[tuple[float, float, float]]] = {}
-        if feat_file.is_file():
+        if tz_jsons:
+            from src.tta_zoom import combine_tta_zoom_prob
+
+            for fj in tz_jsons:
+                data = json.loads(fj.read_text(encoding="utf-8"))
+                for stem, ch in data.items():
+                    combined = [
+                        (
+                            float(c[0]),
+                            float(c[1]),
+                            float(
+                                combine_tta_zoom_prob(
+                                    c[2],
+                                    c[3],
+                                    c[4],
+                                    c[5],
+                                    zoom_weight=zoom_weight,
+                                    zoom_gate=zoom_gate,
+                                )
+                            ),
+                        )
+                        for c in ch
+                    ]
+                    if abs(temp - 1.0) > 1e-6 and combined:
+                        p_t = torch.tensor([c[2] for c in combined], dtype=torch.float32).clamp(1e-5, 1.0 - 1e-5)
+                        logits = torch.log(p_t / (1.0 - p_t))
+                        probs = torch.sigmoid(logits / temp).tolist()
+                        t_map[stem] = [(c[0], c[1], float(p)) for c, p in zip(combined, probs)]
+                    else:
+                        t_map[stem] = combined
+        elif feat_file.is_file():
             feat_data = torch.load(feat_file, map_location="cpu", weights_only=False)
             for stem, item in feat_data.items():
                 logits = item["base_logits"].reshape(-1).float()
@@ -418,6 +471,10 @@ class IWDDClipDataset(Dataset):
         teacher_chunks: dict[str, list[tuple[float, float, float]]] | None = None,
         kd_alpha: float = 0.0,
         balanced_night_aug: bool = False,
+        num_classes: int = 1,
+        motion_crop_prob: float = 0.0,
+        motion_crop_frac: float = 0.55,
+        boundary_hard_neg: bool = False,
     ) -> None:
         self.samples = _build_clip_samples(
             records,
@@ -428,6 +485,10 @@ class IWDDClipDataset(Dataset):
         self.img_size = int(img_size)
         self.clip_len = int(clip_len)
         self.target_fps = float(target_fps)
+        self.num_classes = int(num_classes)
+        self.motion_crop_prob = float(motion_crop_prob)
+        self.motion_crop_frac = float(motion_crop_frac)
+        self.boundary_hard_neg = bool(boundary_hard_neg)
         self.is_train = is_train
         self.rng = random.Random(seed)
         self.teacher_chunks = teacher_chunks
@@ -505,8 +566,24 @@ class IWDDClipDataset(Dataset):
 
     def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
         sample = self.samples[idx]
-        t_start = _sample_t_start(sample, deterministic=not self.is_train, rng=self.rng)
+        t_start = _sample_t_start(
+            sample,
+            deterministic=not self.is_train,
+            rng=self.rng,
+            boundary_hard_neg=self.boundary_hard_neg,
+        )
         clip_np = self._load_clip_array(sample.record, t_start)
+
+        if self.is_train and self.motion_crop_prob > 0.0 and self.rng.random() < self.motion_crop_prob:
+            from src.tta_zoom import compute_motion_crop_box, crop_and_resize_clip
+
+            frames_list = [clip_np[i] for i in range(len(clip_np))]
+            box, peak = compute_motion_crop_box(
+                frames_list, zoom_frac=self.motion_crop_frac, min_motion=5.0
+            )
+            if peak >= 5.0:
+                cropped = crop_and_resize_clip(frames_list, box, img_size=self.decode_size)
+                clip_np = np.stack(cropped, axis=0)
 
         # (T, H, W, 3) uint8 -> (T, 3, H, W) uint8 per transforms.v2 coerente sui 16 frame
         clip_t = torch.from_numpy(clip_np).permute(0, 3, 1, 2).contiguous()
@@ -519,7 +596,8 @@ class IWDDClipDataset(Dataset):
         # (T, 3, H, W) -> (3, T, H, W) e normalizzazione Kinetics-400
         clip_cthw = clip_01.permute(1, 0, 2, 3).contiguous()
         clip_norm = (clip_cthw - self.mean) / self.std
-        target_val = float(sample.label)
+
+        p_teacher: float | None = None
         if (
             self.is_train
             and self.teacher_chunks is not None
@@ -531,6 +609,23 @@ class IWDDClipDataset(Dataset):
                 t_start,
                 clip_sec=self.clip_len / self.target_fps,
             )
+
+        if self.num_classes == 3:
+            y = [0.0, 0.0, 0.0]
+            y[int(sample.class_id)] = 1.0
+            if p_teacher is not None:
+                if sample.class_id == 1:
+                    y_t = [1.0 - p_teacher, p_teacher, 0.0]
+                elif sample.class_id == 2:
+                    y_t = [1.0 - p_teacher, 0.0, p_teacher]
+                else:
+                    y_t = [1.0 - p_teacher, 0.5 * p_teacher, 0.5 * p_teacher]
+                a = self.kd_alpha
+                y = [(1.0 - a) * y[i] + a * y_t[i] for i in range(3)]
+            return clip_norm, torch.tensor(y, dtype=torch.float32)
+
+        target_val = float(sample.label)
+        if p_teacher is not None:
             target_val = (1.0 - self.kd_alpha) * target_val + self.kd_alpha * p_teacher
         label_t = torch.tensor(target_val, dtype=torch.float32)
         return clip_norm, label_t
@@ -569,6 +664,10 @@ def build_dataloaders(
     teacher_chunks: dict[str, list[tuple[float, float, float]]] | None = None,
     kd_alpha: float = 0.0,
     balanced_night_aug: bool = False,
+    num_classes: int = 1,
+    motion_crop_prob: float = 0.0,
+    motion_crop_frac: float = 0.55,
+    boundary_hard_neg: bool = False,
 ) -> tuple[DataLoader, DataLoader]:
     """Costruisce train_loader e val_loader dallo split interno di dataset/train/."""
     records = load_video_records(config.TRAIN_DIR)
@@ -589,6 +688,10 @@ def build_dataloaders(
         teacher_chunks=teacher_chunks,
         kd_alpha=kd_alpha,
         balanced_night_aug=balanced_night_aug,
+        num_classes=num_classes,
+        motion_crop_prob=motion_crop_prob,
+        motion_crop_frac=motion_crop_frac,
+        boundary_hard_neg=boundary_hard_neg,
     )
     val_ds = IWDDClipDataset(
         records=val_recs,
@@ -598,6 +701,7 @@ def build_dataloaders(
         is_train=False,
         use_cache=use_cache,
         cache_dir=cache_dir,
+        num_classes=num_classes,
         seed=seed,
     )
 

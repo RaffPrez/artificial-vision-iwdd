@@ -8,6 +8,8 @@ import cv2
 import numpy as np
 import torch
 
+from src.model import logits_to_dump_prob
+
 
 def _clip_to_tensor(
     frames_rgb: Sequence[np.ndarray],
@@ -185,7 +187,7 @@ def predict_chunk_tta_zoom(
         if first_param is not None and first_param.is_floating_point() and batch.dtype != first_param.dtype:
             batch = batch.to(dtype=first_param.dtype)
         with torch.inference_mode(), torch.amp.autocast(device_type=device.type, enabled=use_amp):
-            probs = torch.sigmoid(model(batch)).reshape(-1).detach().cpu().tolist()
+            probs = logits_to_dump_prob(model(batch)).detach().cpu().tolist()
         return float(probs[0]), float(probs[1]), float(probs[0]), 0.0
 
     box, peak = compute_motion_crop_box(
@@ -198,6 +200,6 @@ def predict_chunk_tta_zoom(
         batch = batch.to(dtype=first_param.dtype)
 
     with torch.inference_mode(), torch.amp.autocast(device_type=device.type, enabled=use_amp):
-        probs = torch.sigmoid(model(batch)).reshape(-1).detach().cpu().tolist()
+        probs = logits_to_dump_prob(model(batch)).detach().cpu().tolist()
 
     return float(probs[0]), float(probs[1]), float(probs[2]), float(peak)
