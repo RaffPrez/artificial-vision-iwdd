@@ -71,13 +71,18 @@ def combine_tta_zoom_prob(
     mean_chroma: float | None = None,
     chroma_gate: float = 0.0,
     night_skip_tta: bool = False,
+    zoom_boost: bool = False,
 ) -> float:
-    """Combina Flip-TTA e Motion-Zoom 2x (disabilita zoom su scene buie/IR se gated)."""
+    """Combina Flip-TTA e Motion-Zoom 2x (supporta gate buio/IR e modalita' boost)."""
     if is_low_light_or_ir_chunk(
         mean_luma, mean_chroma, luma_gate=luma_gate, chroma_gate=chroma_gate
     ):
         return float(p_full) if night_skip_tta else 0.5 * (float(p_full) + float(p_flip))
     p_tta = 0.5 * (float(p_full) + float(p_flip))
+    if zoom_boost:
+        if float(motion_peak) < float(zoom_gate):
+            return p_tta
+        return max(p_tta, 0.5 * p_tta + 0.5 * float(p_zoom))
     if float(zoom_weight) <= 0.0 or float(motion_peak) < float(zoom_gate):
         return p_tta
     w = min(max(float(zoom_weight), 0.0), 1.0)

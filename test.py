@@ -129,6 +129,7 @@ def analyze_video_streaming(
     luma_gate: float = 0.0,
     chroma_gate: float = 0.0,
     night_skip_tta: bool = False,
+    tta_zoom_boost: bool = False,
 ) -> tuple[int | None, list[ChunkDecision]]:
     """Elabora un video frame-by-frame in streaming (singolo modello o ensemble, RAM/VRAM costanti)."""
     postprocessor.reset()
@@ -186,7 +187,7 @@ def analyze_video_streaming(
     frame_buffers: dict[int, deque[np.ndarray]] = {
         sz: deque(maxlen=clip_len) for sz in unique_sizes
     }
-    use_tta_zoom = float(tta_zoom_weight) > 0.0
+    use_tta_zoom = float(tta_zoom_weight) > 0.0 or bool(tta_zoom_boost)
     orig_buffer: deque[np.ndarray] = deque(maxlen=clip_len)
     time_buffer: deque[float] = deque(maxlen=clip_len)
     decisions: list[ChunkDecision] = []
@@ -234,6 +235,7 @@ def analyze_video_streaming(
                         mean_chroma=mean_chroma,
                         chroma_gate=chroma_gate,
                         night_skip_tta=night_skip_tta,
+                        zoom_boost=tta_zoom_boost,
                     )
                     prob_sum += weight * prob
                     continue
@@ -404,6 +406,11 @@ def parse_args() -> argparse.Namespace:
         help="Peso Motion-Zoom 2x + Causal Flip-TTA (0=off, es. 0.25)",
     )
     parser.add_argument(
+        "--tta-zoom-boost",
+        action="store_true",
+        help="Usa TTA+Z(boost): max(p_tta, 0.5*p_tta + 0.5*p_zoom) su motion >= zoom_gate",
+    )
+    parser.add_argument(
         "--tta-zoom-only-first",
         action="store_true",
         help="Applica Flip-TTA + Motion-Zoom solo al primo modello di --weights",
@@ -505,6 +512,7 @@ def main() -> None:
             luma_gate=args.luma_gate,
             chroma_gate=args.chroma_gate,
             night_skip_tta=args.night_skip_tta,
+            tta_zoom_boost=args.tta_zoom_boost,
         )
         out_txt = results_dir / f"{video_path.stem}.txt"
         with out_txt.open("w", encoding="utf-8") as f:

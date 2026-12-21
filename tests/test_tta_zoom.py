@@ -208,6 +208,51 @@ class TestTTAZoom(unittest.TestCase):
         self.assertGreaterEqual(pfl, 0.0)
         self.assertLessEqual(pfl, 1.0)
 
+    def test_combine_tta_zoom_prob_boost_mode(self) -> None:
+        # Boost positivo: p_zoom > p_tta -> 0.5 * p_tta + 0.5 * p_zoom
+        self.assertAlmostEqual(
+            combine_tta_zoom_prob(
+                0.3, 0.5, 0.9, motion_peak=12.0, zoom_weight=0.0, zoom_gate=8.0, zoom_boost=True
+            ),
+            0.5 * 0.4 + 0.5 * 0.9,
+            places=6,
+        )
+        # Boost non abbassa mai p_tta quando p_zoom < p_tta
+        self.assertAlmostEqual(
+            combine_tta_zoom_prob(
+                0.7, 0.7, 0.2, motion_peak=12.0, zoom_weight=0.0, zoom_gate=8.0, zoom_boost=True
+            ),
+            0.7,
+            places=6,
+        )
+        # Sotto zoom_gate -> p_tta
+        self.assertAlmostEqual(
+            combine_tta_zoom_prob(
+                0.3, 0.5, 0.95, motion_peak=3.0, zoom_weight=0.0, zoom_gate=8.0, zoom_boost=True
+            ),
+            0.4,
+            places=6,
+        )
+        # Rispetta chroma_gate (IR) sia con night_skip_tta=False che True
+        self.assertAlmostEqual(
+            combine_tta_zoom_prob(
+                0.3, 0.5, 0.95, motion_peak=12.0, zoom_weight=0.0, zoom_gate=8.0,
+                mean_luma=110.0, luma_gate=65.0, mean_chroma=1.0, chroma_gate=3.0,
+                night_skip_tta=False, zoom_boost=True,
+            ),
+            0.4,
+            places=6,
+        )
+        self.assertAlmostEqual(
+            combine_tta_zoom_prob(
+                0.3, 0.5, 0.95, motion_peak=12.0, zoom_weight=0.0, zoom_gate=8.0,
+                mean_luma=110.0, luma_gate=65.0, mean_chroma=1.0, chroma_gate=3.0,
+                night_skip_tta=True, zoom_boost=True,
+            ),
+            0.3,
+            places=6,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
