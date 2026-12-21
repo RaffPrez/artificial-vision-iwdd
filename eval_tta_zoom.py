@@ -396,6 +396,25 @@ def parse_args() -> argparse.Namespace:
         default=0.25,
         help="Peso zoom usato nella sezione 5 Luminance/IR-Gated",
     )
+    p.add_argument(
+        "--fp16",
+        action="store_true",
+        help="Carica i checkpoint fold in float16 su CUDA durante l'estrazione TTA+Zoom",
+    )
+    p.add_argument(
+        "--pair-weights-a",
+        type=float,
+        nargs="+",
+        default=[0.6],
+        help="Pesi del modello A (gated) nella sezione 5b, es. 0.5 0.4",
+    )
+    p.add_argument(
+        "--pair-thresholds",
+        type=float,
+        nargs="+",
+        default=[0.45, 0.40],
+        help="Soglie valutate nella sezione 5b, es. 0.50 0.45",
+    )
     p.add_argument("--folds", type=int, default=5)
     p.add_argument("--seed", type=int, default=config.SEED)
     p.add_argument("--zoom-frac", type=float, default=0.55)
@@ -424,7 +443,7 @@ def main() -> None:
             if not ckpt.is_file():
                 raise FileNotFoundError(f"Checkpoint mancante: {ckpt}")
             print(f"[fold {k}] estraggo Flip-TTA + Motion-Zoom da {ckpt.name} ({len(folds[k])} video)...")
-            model, meta = load_checkpoint(ckpt, device=device)
+            model, meta = load_checkpoint(ckpt, device=device, half=args.fp16)
             model.eval()
             fold_data = {}
             for idx, rec in enumerate(folds[k], 1):
@@ -656,42 +675,49 @@ def main() -> None:
             common_p = sorted(set(raw_pooled) & set(chunks_pb))
             gt_pp = {s: gt[s] for s in common_p}
             ch_pb = {s: chunks_pb[s] for s in common_p}
-            print(f"\n--- 5b. Coppia 0.6 x Gated + 0.4 x {pdir.name} ({len(common_p)} video) ---")
+            print(f"\n--- 5b. Coppia Gated + {pdir.name} ({len(common_p)} video) ---")
             p_rows: list[dict[str, Any]] = []
             best_pair_gated: tuple[tuple[float, float], str, Chunks, float] | None = None
-            for cfg_key in gate_configs:
-                lg, cg, skip_tta = cfg_key
-                lbl = _gate_label(lg, cg, skip_tta)
-                ch_pa = {s: gated_chunks_by_cfg[cfg_key][s] for s in common_p}
-                blended = _blend_chunks_multi([ch_pa, ch_pb], [0.6, 0.4])
-                for thr in (0.45, 0.40):
-                    evals = evaluate_pooled(blended, gt_pp, thr)
-                    tag = f"{lbl} @{thr:.2f}"
-                    print(_row_day_night(tag, evals))
-                    m = _metrics(evals)
-                    by_tod = ev.group_breakdown(evals, "time_of_day", t_max=10.0, m_target=2.0)
-                    p_rows.append(
-                        {
-                            "gate": lbl,
-                            "luma_gate": lg,
-                            "chroma_gate": cg,
-                            "night_skip_tta": skip_tta,
-                            "threshold": thr,
-                            "f1": float(m["f1"]),
-                            "day_f1": float(by_tod.get("day", {}).get("f1", 0.0)),
-                            "night_f1": float(by_tod.get("night", {}).get("f1", 0.0)),
-                            "metrics": m,
-                        }
-                    )
-                    if lg > 0.0 or cg > 0.0:
-                        d_val = float(m["delay_abs_mean"]) if m["delay_abs_mean"] is not None else 99.0
-                        cand = ((float(m["f1"]), -d_val), lbl, blended, thr)
-                        if best_pair_gated is None or cand[0] > best_pair_gated[0]:
-                            best_pair_gated = cand
+            multi_w = len(args.pair_weights_a) > 1
+            for wa_raw in args.pair_weights_a:
+                wa = float(wa_raw)
+                wb = 1.0 - wa
+                w_lbl = f"{int(round(wa * 10))}/{int(round(wb * 10))} "
+                for cfg_key in gate_configs:
+                    lg, cg, skip_tta = cfg_key
+                    lbl = _gate_label(lg, cg, skip_tta)
+                    ch_pa = {s: gated_chunks_by_cfg[cfg_key][s] for s in common_p}
+                    blended = _blend_chunks_multi([ch_pa, ch_pb], [wa, wb])
+                    for thr in args.pair_thresholds:
+                        evals = evaluate_pooled(blended, gt_pp, thr)
+                        full_lbl = f"{w_lbl}{lbl}" if multi_w else lbl
+                        tag = f"{full_lbl} @{thr:.2f}"
+                        print(_row_day_night(tag, evals))
+                        m = _metrics(evals)
+                        by_tod = ev.group_breakdown(evals, "time_of_day", t_max=10.0, m_target=2.0)
+                        p_rows.append(
+                            {
+                                "gate": lbl,
+                                "weights": [wa, wb],
+                                "luma_gate": lg,
+                                "chroma_gate": cg,
+                                "night_skip_tta": skip_tta,
+                                "threshold": thr,
+                                "f1": float(m["f1"]),
+                                "day_f1": float(by_tod.get("day", {}).get("f1", 0.0)),
+                                "night_f1": float(by_tod.get("night", {}).get("f1", 0.0)),
+                                "metrics": m,
+                            }
+                        )
+                        if lg > 0.0 or cg > 0.0:
+                            d_val = float(m["delay_abs_mean"]) if m["delay_abs_mean"] is not None else 99.0
+                            cand = ((float(m["f1"]), -d_val), full_lbl, blended, thr)
+                            if best_pair_gated is None or cand[0] > best_pair_gated[0]:
+                                best_pair_gated = cand
             best_pg_summary = None
             if best_pair_gated is not None:
                 best_pg_summary = _detailed_summary(
-                    f"Miglior coppia gated 60/40 {pdir.name} ({best_pair_gated[1]})",
+                    f"Miglior coppia gated {pdir.name} ({best_pair_gated[1]})",
                     best_pair_gated[2],
                     gt_pp,
                     fold_of,
