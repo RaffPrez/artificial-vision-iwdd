@@ -1,7 +1,7 @@
 """Factory modelli di Action Recognition, fine-tuning a 2 stadi e checkpoint offline.
 
 Supporta: r2plus1d_18, s3d, mc3_18, r3d_18, mvit_v2_s, swin3d_t, swin3d_s, swin3d_b,
-dual_s3d_r2p1d, videomae_large_k400, videomae_base_ssv2, vjepa2_vitl_ssv2.
+dual_s3d_r2p1d, videomae_large_k400, videomae_base_ssv2, vjepa2_vitl_ssv2, timesformer_hr_ssv2.
 """
 
 from __future__ import annotations
@@ -153,6 +153,16 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         std=IMAGENET_STD,
         family="vjepa2",
         hf_repo="facebook/vjepa2-vitl-fpc16-256-ssv2",
+    ),
+    "timesformer_hr_ssv2": ModelSpec(
+        builder=None,
+        weights=None,
+        head_attr="head",
+        img_size=448,
+        mean=MVIT_MEAN,
+        std=MVIT_STD,
+        family="timesformer",
+        hf_repo="facebook/timesformer-hr-finetuned-ssv2",
     ),
 }
 
@@ -411,7 +421,12 @@ def _set_hf_grad_checkpointing(module: nn.Module | None, enabled: bool) -> None:
         try:
             module.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         except TypeError:
-            module.gradient_checkpointing_enable()
+            try:
+                module.gradient_checkpointing_enable()
+            except ValueError:
+                pass
+        except ValueError:
+            pass
     elif (not enabled) and hasattr(module, "gradient_checkpointing_disable"):
         module.gradient_checkpointing_disable()
 
@@ -424,6 +439,27 @@ def _set_videomae_grad_checkpointing(model: nn.Module, enabled: bool) -> None:
 def _set_vjepa2_grad_checkpointing(model: nn.Module, enabled: bool) -> None:
     """Abilita/disabilita gradient checkpointing non-reentrant su V-JEPA 2."""
     _set_hf_grad_checkpointing(getattr(model, "vjepa2", None), enabled)
+
+
+def _set_timesformer_grad_checkpointing(model: nn.Module, enabled: bool) -> None:
+    """Abilita/disabilita gradient checkpointing non-reentrant su TimeSformer."""
+    _set_hf_grad_checkpointing(getattr(model, "timesformer", None), enabled)
+
+
+def _default_timesformer_config_dict(model_name: str) -> dict[str, Any]:
+    """Configurazione di fallback offline per TimeSformer-HR SSv2 (16x448x448)."""
+    _ = model_name
+    return {
+        "image_size": 448,
+        "patch_size": 16,
+        "num_channels": 3,
+        "num_frames": 16,
+        "hidden_size": 768,
+        "num_hidden_layers": 12,
+        "num_attention_heads": 12,
+        "intermediate_size": 3072,
+        "attention_type": "divided_space_time",
+    }
 
 
 def _default_vjepa2_config_dict(model_name: str) -> dict[str, Any]:
@@ -629,6 +665,82 @@ class VJEPA2ActionModel(nn.Module):
         return self.head(self.extract_features(x))
 
 
+class TimesformerActionModel(nn.Module):
+    """Wrapper per TimeSformer (HuggingFace) compatibile con pipeline 5D (B, 3, T, H, W) e checkpoint offline."""
+
+    def __init__(
+        self,
+        model_name: str,
+        hf_repo: str | None,
+        pretrained: bool = True,
+        num_classes: int = 1,
+        dropout: float = 0.3,
+        hf_config: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__()
+        try:
+            from transformers import (
+                TimesformerConfig,
+                TimesformerForVideoClassification,
+                TimesformerModel,
+            )
+        except ImportError as exc:
+            raise ImportError(
+                "Pacchetto `transformers` mancante. Installalo con: pip install transformers"
+            ) from exc
+
+        self.model_name = model_name
+        self.hf_repo = hf_repo
+
+        if pretrained:
+            if not hf_repo:
+                raise ValueError(f"hf_repo mancante per il modello pretrained '{model_name}'.")
+            hf_cls = TimesformerForVideoClassification.from_pretrained(hf_repo)
+            self.timesformer = hf_cls.timesformer
+        else:
+            cfg_dict = (
+                dict(hf_config)
+                if hf_config is not None
+                else _default_timesformer_config_dict(model_name)
+            )
+            cfg = TimesformerConfig.from_dict(cfg_dict)
+            self.timesformer = TimesformerModel(cfg)
+
+        self.hidden_size = int(self.timesformer.config.hidden_size)
+        self.head = nn.Sequential(
+            nn.Dropout(p=dropout),
+            nn.Linear(self.hidden_size, num_classes),
+        )
+
+    def train(self, mode: bool = True) -> "TimesformerActionModel":
+        """Mantiene in eval() embeddings e blocchi encoder congelati."""
+        super().train(mode)
+        if mode:
+            _freeze_eval_if_no_grad(self.timesformer)
+            if hasattr(self.timesformer, "embeddings"):
+                _freeze_eval_if_no_grad(self.timesformer.embeddings)
+            encoder = getattr(self.timesformer, "encoder", None)
+            layers = getattr(encoder, "layer", None)
+            if layers is not None:
+                for block in layers:
+                    _freeze_eval_if_no_grad(block)
+        return self
+
+    def extract_features(self, x: torch.Tensor) -> torch.Tensor:
+        """Estrae il token [CLS] (B, hidden_size) da tensore (B, 3, T, H, W)."""
+        pixel_values = x.permute(0, 2, 1, 3, 4).contiguous()
+        enc_grad = torch.is_grad_enabled() and (
+            x.requires_grad or any(p.requires_grad for p in self.timesformer.parameters())
+        )
+        with torch.set_grad_enabled(enc_grad):
+            outputs = self.timesformer(pixel_values=pixel_values)
+        seq = outputs.last_hidden_state if hasattr(outputs, "last_hidden_state") else outputs[0]
+        return seq[:, 0]
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.head(self.extract_features(x))
+
+
 def get_model_spec(name: str) -> ModelSpec:
     """Restituisce le specifiche di default (input size, mean, std) per il modello."""
     if name not in MODEL_REGISTRY:
@@ -675,7 +787,7 @@ def get_feature_dim(model: nn.Module, model_name: str) -> int:
         return int(model.classifier[1].in_channels)
     if spec.family == "video_resnet":
         return int(model.fc[1].in_features)
-    if spec.family in ("mvit", "swin3d", "videomae", "vjepa2"):
+    if spec.family in ("mvit", "swin3d", "videomae", "vjepa2", "timesformer"):
         return int(model.head[1].in_features)
     raise ValueError(f"Estrazione feature non supportata per la famiglia '{spec.family}'.")
 
@@ -714,7 +826,7 @@ def extract_features_and_logit(
         h = h.permute(0, 4, 1, 2, 3)
         feat = torch.flatten(model.avgpool(h), 1)
         return feat, model.head(feat)
-    if spec.family in ("videomae", "vjepa2"):
+    if spec.family in ("videomae", "vjepa2", "timesformer"):
         feat = model.extract_features(x)
         return feat, model.head(feat)
     raise ValueError(f"Estrazione feature non supportata per la famiglia '{spec.family}'.")
@@ -763,6 +875,15 @@ def build_action_model(
             dropout=dropout,
             hf_config=hf_config,
         )
+    if spec.family == "timesformer":
+        return TimesformerActionModel(
+            model_name=name,
+            hf_repo=spec.hf_repo,
+            pretrained=pretrained,
+            num_classes=num_classes,
+            dropout=dropout,
+            hf_config=hf_config,
+        )
     weights = spec.weights if pretrained else None
     model = spec.builder(weights=weights)
     _replace_head(model, spec, num_classes=num_classes, dropout=dropout)
@@ -795,6 +916,8 @@ def set_trainable_stage(
             _set_videomae_grad_checkpointing(model, True)
         elif spec.family == "vjepa2":
             _set_vjepa2_grad_checkpointing(model, True)
+        elif spec.family == "timesformer":
+            _set_timesformer_grad_checkpointing(model, True)
         return
 
     if stage not in ("head", "partial"):
@@ -812,6 +935,8 @@ def set_trainable_stage(
             _set_videomae_grad_checkpointing(model, False)
         elif spec.family == "vjepa2":
             _set_vjepa2_grad_checkpointing(model, False)
+        elif spec.family == "timesformer":
+            _set_timesformer_grad_checkpointing(model, False)
         return
 
     if spec.family == "video_resnet":
@@ -871,6 +996,15 @@ def set_trainable_stage(
             _set_vjepa2_grad_checkpointing(model, True)
         else:
             _set_vjepa2_grad_checkpointing(model, False)
+    elif spec.family == "timesformer":
+        layers = model.timesformer.encoder.layer
+        n_req = 4 if unfreeze_blocks is None else max(1, int(unfreeze_blocks))
+        n_unfreeze = min(n_req, len(layers))
+        for block in layers[-n_unfreeze:]:
+            _set_module_grad(block, True)
+        if getattr(model.timesformer, "layernorm", None) is not None:
+            _set_module_grad(model.timesformer.layernorm, True)
+        _set_timesformer_grad_checkpointing(model, True)
 
 
 def get_optimizer_param_groups(
@@ -884,11 +1018,13 @@ def get_optimizer_param_groups(
     """Costruisce i param_groups per AdamW con LR differenziato backbone/testa (e opzionale LLRD)."""
     spec = get_model_spec(model_name)
     head_prefix = f"{spec.head_attr}."
-    use_llrd = spec.family in ("videomae", "vjepa2") and 0.0 < float(layer_decay) < 1.0
+    use_llrd = spec.family in ("videomae", "vjepa2", "timesformer") and 0.0 < float(layer_decay) < 1.0
     if not use_llrd:
         n_layers = 0
     elif spec.family == "videomae":
         n_layers = len(model.videomae.encoder.layer)
+    elif spec.family == "timesformer":
+        n_layers = len(model.timesformer.encoder.layer)
     else:
         n_layers = len(_vjepa2_encoder_layers(model))
 
@@ -928,6 +1064,14 @@ def get_optimizer_param_groups(
             or param_name.startswith("vjepa2.embeddings.")
         ):
             lr = float(backbone_lr) * (float(layer_decay) ** (n_layers + 1))
+        elif use_llrd and spec.family == "timesformer" and param_name.startswith("timesformer.encoder.layer."):
+            layer_idx = int(param_name.split(".")[3])
+            depth = max(0, (n_layers - 1) - layer_idx)
+            lr = float(backbone_lr) * (float(layer_decay) ** depth)
+        elif use_llrd and spec.family == "timesformer" and param_name.startswith("timesformer.embeddings."):
+            lr = float(backbone_lr) * (float(layer_decay) ** n_layers)
+        elif use_llrd and spec.family == "timesformer" and param_name.startswith("timesformer.layernorm."):
+            lr = float(backbone_lr)
         else:
             lr = float(backbone_lr)
         # Bias e parametri di normalizzazione (1D) senza weight decay
@@ -987,6 +1131,8 @@ def save_checkpoint(
         payload["hf_config"] = _sanitize_for_checkpoint(base.videomae.config.to_dict())
     elif hasattr(base, "vjepa2") and hasattr(base.vjepa2, "config"):
         payload["hf_config"] = _sanitize_for_checkpoint(base.vjepa2.config.to_dict())
+    elif hasattr(base, "timesformer") and hasattr(base.timesformer, "config"):
+        payload["hf_config"] = _sanitize_for_checkpoint(base.timesformer.config.to_dict())
     if extra:
         payload["extra"] = _sanitize_for_checkpoint(extra)
     torch.save(payload, out_path)
