@@ -356,6 +356,7 @@ def _load_dataloaders(
         train_ds = dataset_mod.IWDDClipDataset(
             records=records,
             img_size=img_size,
+            target_fps=args.target_fps,
             mean=mean,
             std=std,
             is_train=True,
@@ -398,6 +399,7 @@ def _load_dataloaders(
         num_classes=args.num_classes,
         motion_crop_prob=args.motion_crop_prob,
         boundary_hard_neg=args.boundary_hard_neg,
+        target_fps=args.target_fps,
     )
 
 
@@ -431,6 +433,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Fine-tuning a 2 stadi Action Recognition")
     parser.add_argument("--model", default="r2plus1d_18", choices=sorted(MODEL_REGISTRY))
     parser.add_argument("--img-size", type=int, default=None, help="Override lato frame (112/224)")
+    parser.add_argument("--target-fps", type=float, default=float(config.TARGET_FPS), help="FPS campionamento clip (5.0 -> 3.2s, 3.0 -> 5.33s)")
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--grad-accum", type=int, default=1, help="Gradient accumulation steps (es. 2 con batch-size 8)")
     parser.add_argument("--epochs-head", type=int, default=4, help="Epoche Stadio A (solo testa)")
@@ -508,12 +511,12 @@ def main() -> None:
 
     cfg_snapshot: dict[str, Any] = {
         "clip_len": config.CLIP_LEN,
-        "target_fps": config.TARGET_FPS,
+        "target_fps": float(args.target_fps),
         "img_size": img_size,
         "mean": list(spec.mean),
         "std": list(spec.std),
         "threshold": config.THRESHOLD,
-        "stride_sec": config.STRIDE_SEC,
+        "stride_sec": float(config.CLIP_LEN / float(args.target_fps)),
         "onset_rule": config.ONSET_RULE,
     }
 

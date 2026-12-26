@@ -101,6 +101,19 @@ def _predict_chunk_prob(
     return float(prob)
 
 
+def _apply_temperature(prob: float, temp: float) -> float:
+    """Applica temperature scaling su una probabilita' scalare in [0, 1]."""
+    t = max(1e-3, float(temp))
+    if abs(t - 1.0) <= 1e-6:
+        return float(prob)
+    p = min(max(float(prob), 1e-6), 1.0 - 1e-6)
+    z = math.log(p / (1.0 - p)) / t
+    if z >= 0.0:
+        return float(1.0 / (1.0 + math.exp(-z)))
+    ez = math.exp(z)
+    return float(ez / (1.0 + ez))
+
+
 def analyze_video_streaming(
     video_path: Path,
     model: torch.nn.Module | None,
@@ -130,6 +143,7 @@ def analyze_video_streaming(
     chroma_gate: float = 0.0,
     night_skip_tta: bool = False,
     tta_zoom_boost: bool = False,
+    model_temps: Sequence[float] | None = None,
 ) -> tuple[int | None, list[ChunkDecision]]:
     """Elabora un video frame-by-frame in streaming (singolo modello o ensemble, RAM/VRAM costanti)."""
     postprocessor.reset()
@@ -177,6 +191,17 @@ def analyze_video_streaming(
                 torch.tensor(std, dtype=torch.float32).view(3, 1, 1, 1),
                 1.0,
             )
+        )
+
+    if model_temps is None:
+        temps = [1.0] * len(specs)
+    elif len(model_temps) == 1:
+        temps = [float(model_temps[0])] * len(specs)
+    elif len(model_temps) == len(specs):
+        temps = [float(t) for t in model_temps]
+    else:
+        raise ValueError(
+            f"model_temps ({len(model_temps)}) deve avere lunghezza 1 o pari al numero di modelli ({len(specs)})."
         )
 
     for m, _, _, _, _ in specs:
@@ -237,13 +262,13 @@ def analyze_video_streaming(
                         night_skip_tta=night_skip_tta,
                         zoom_boost=tta_zoom_boost,
                     )
-                    prob_sum += weight * prob
+                    prob_sum += weight * _apply_temperature(prob, temps[idx])
                     continue
             frames = list(frame_buffers[sz])
             if pad_short:
                 while len(frames) < clip_len:
                     frames.append(frames[-1])
-            prob_sum += weight * pred_fn(m, frames, m_mean_t, m_std_t, device)
+            prob_sum += weight * _apply_temperature(pred_fn(m, frames, m_mean_t, m_std_t, device), temps[idx])
         return float(prob_sum)
 
     cap = cv2.VideoCapture(str(video_path))
@@ -439,6 +464,13 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Carica i checkpoint in float16 su CUDA per dimezzare la VRAM di inferenza (es. V-JEPA 2)",
     )
+    parser.add_argument(
+        "--temps",
+        type=float,
+        nargs="+",
+        default=None,
+        help="Temperature scaling per modello in --weights (es. 0.91 0.97; default 1.0)",
+    )
     parser.add_argument("--verbose", action="store_true", help="Stampa punteggi chunk per chunk")
     return parser.parse_args()
 
@@ -462,6 +494,11 @@ def main() -> None:
         ens_weights = [float(w) for w in args.ensemble_weights]
     else:
         ens_weights = [1.0] * len(weights_paths)
+
+    if args.temps is not None and len(args.temps) not in (1, len(weights_paths)):
+        raise ValueError(
+            f"--temps ({len(args.temps)}) deve avere lunghezza 1 o pari a --weights ({len(weights_paths)})."
+        )
 
     loaded_ensemble: list[tuple[torch.nn.Module, dict[str, Any], float]] = []
     for wp, ew in zip(weights_paths, ens_weights):
@@ -513,6 +550,7 @@ def main() -> None:
             chroma_gate=args.chroma_gate,
             night_skip_tta=args.night_skip_tta,
             tta_zoom_boost=args.tta_zoom_boost,
+            model_temps=args.temps,
         )
         out_txt = results_dir / f"{video_path.stem}.txt"
         with out_txt.open("w", encoding="utf-8") as f:

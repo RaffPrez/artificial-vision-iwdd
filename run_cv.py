@@ -116,6 +116,7 @@ def train_one_fold(
         return IWDDClipDataset(
             records=recs,
             img_size=img_size,
+            target_fps=args.target_fps,
             mean=spec.mean,
             std=spec.std,
             is_train=is_train,
@@ -160,12 +161,12 @@ def train_one_fold(
     criterion = nn.BCEWithLogitsLoss()
     cfg_snapshot: dict[str, Any] = {
         "clip_len": config.CLIP_LEN,
-        "target_fps": config.TARGET_FPS,
+        "target_fps": float(args.target_fps),
         "img_size": img_size,
         "mean": list(spec.mean),
         "std": list(spec.std),
         "threshold": config.THRESHOLD,
-        "stride_sec": config.STRIDE_SEC,
+        "stride_sec": float(config.CLIP_LEN / float(args.target_fps)),
         "onset_rule": config.ONSET_RULE,
     }
 
@@ -367,6 +368,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--run-folds", type=int, nargs="+", default=None, help="Esegui solo questi fold (es. 0 1)")
     p.add_argument("--aggregate-only", action="store_true", help="Non addestra: aggrega i fold gia' calcolati")
     p.add_argument("--img-size", type=int, default=None)
+    p.add_argument("--target-fps", type=float, default=float(config.TARGET_FPS), help="FPS campionamento clip (5.0 -> 3.2s, 3.0 -> 5.33s)")
     p.add_argument("--batch-size", type=int, default=16)
     p.add_argument("--grad-accum", type=int, default=1, help="Gradient accumulation steps")
     p.add_argument("--epochs-head", type=int, default=4)

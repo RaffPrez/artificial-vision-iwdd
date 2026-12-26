@@ -269,13 +269,14 @@ def _sample_t_start(
     deterministic: bool,
     rng: random.Random,
     boundary_hard_neg: bool = False,
+    clip_sec: float = config.CLIP_SEC,
 ) -> float:
     """Determina l'istante di inizio t_start (in secondi) in base alle regole di config.py."""
     if sample.fixed_t_start is not None:
         return sample.fixed_t_start
 
     rec = sample.record
-    clip_sec = config.CLIP_SEC
+    clip_sec = float(clip_sec)
 
     if sample.kind == "pos":
         # Clip centrata sull'azione da g in poi (al max POS_START_BEFORE_G prima di g)
@@ -305,10 +306,12 @@ def _build_clip_samples(
     include_hard_negatives: bool = True,
     is_train: bool = True,
     pos_per_video: int = 1,
+    clip_sec: float = config.CLIP_SEC,
 ) -> list[ClipSample]:
     """Costruisce l'elenco di clip positive, negative e hard negative dai JSON."""
     samples: list[ClipSample] = []
     max_hn = getattr(config, "MAX_HARD_NEG_PER_POS", 2)
+    clip_sec = float(clip_sec)
     n_pos_clips = max(1, int(pos_per_video)) if is_train else 1
     for rec in records:
         if rec.is_positive:
@@ -316,8 +319,8 @@ def _build_clip_samples(
             for _ in range(n_pos_clips):
                 samples.append(ClipSample(record=rec, label=1.0, kind="pos", class_id=cid))
             pre_len = rec.onset - config.NEG_END_BEFORE
-            if include_hard_negatives and pre_len >= config.CLIP_SEC:
-                if is_train and pre_len >= 2.5 * config.CLIP_SEC and max_hn >= 2:
+            if include_hard_negatives and pre_len >= clip_sec:
+                if is_train and pre_len >= 2.5 * clip_sec and max_hn >= 2:
                     # 2 finestre pre-g sui video positivi lunghi (es. g >= 8.5s)
                     samples.append(ClipSample(record=rec, label=0.0, kind="hard_neg", class_id=0))
                     samples.append(ClipSample(record=rec, label=0.0, kind="hard_neg", class_id=0))
@@ -476,15 +479,17 @@ class IWDDClipDataset(Dataset):
         motion_crop_frac: float = 0.55,
         boundary_hard_neg: bool = False,
     ) -> None:
+        self.img_size = int(img_size)
+        self.clip_len = int(clip_len)
+        self.target_fps = float(target_fps)
+        self.clip_sec = float(self.clip_len) / float(self.target_fps)
         self.samples = _build_clip_samples(
             records,
             include_hard_negatives=True,
             is_train=is_train,
             pos_per_video=pos_per_video,
+            clip_sec=self.clip_sec,
         )
-        self.img_size = int(img_size)
-        self.clip_len = int(clip_len)
-        self.target_fps = float(target_fps)
         self.num_classes = int(num_classes)
         self.motion_crop_prob = float(motion_crop_prob)
         self.motion_crop_frac = float(motion_crop_frac)
@@ -504,7 +509,7 @@ class IWDDClipDataset(Dataset):
         self.cache_dir: Path | None = None
         if use_cache:
             base_cache = Path(cache_dir) if cache_dir is not None else config.CACHE_DIR
-            root_cache = base_cache / f"fps{int(self.target_fps)}_s{self.decode_size}"
+            root_cache = base_cache / f"fps{self.target_fps:g}_s{self.decode_size}"
             self.cache_dir = root_cache
             for rec in records:
                 _ensure_cached_video(rec, root_cache, self.target_fps, self.decode_size)
@@ -571,6 +576,7 @@ class IWDDClipDataset(Dataset):
             deterministic=not self.is_train,
             rng=self.rng,
             boundary_hard_neg=self.boundary_hard_neg,
+            clip_sec=self.clip_sec,
         )
         clip_np = self._load_clip_array(sample.record, t_start)
 
@@ -668,6 +674,7 @@ def build_dataloaders(
     motion_crop_prob: float = 0.0,
     motion_crop_frac: float = 0.55,
     boundary_hard_neg: bool = False,
+    target_fps: float = config.TARGET_FPS,
 ) -> tuple[DataLoader, DataLoader]:
     """Costruisce train_loader e val_loader dallo split interno di dataset/train/."""
     records = load_video_records(config.TRAIN_DIR)
@@ -678,6 +685,7 @@ def build_dataloaders(
     train_ds = IWDDClipDataset(
         records=train_recs,
         img_size=img_size,
+        target_fps=target_fps,
         mean=mean,
         std=std,
         is_train=True,
@@ -696,6 +704,7 @@ def build_dataloaders(
     val_ds = IWDDClipDataset(
         records=val_recs,
         img_size=img_size,
+        target_fps=target_fps,
         mean=mean,
         std=std,
         is_train=False,
