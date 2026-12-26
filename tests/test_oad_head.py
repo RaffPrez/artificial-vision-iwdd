@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import argparse
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import cv2
 import numpy as np
@@ -293,6 +295,70 @@ class TestOADHead(unittest.TestCase):
             self.assertEqual(meta["variant"], "smoke")
             for param in loaded.parameters():
                 self.assertTrue(torch.isfinite(param).all())
+
+    def test_default_champion_e30_resolution_and_e19_fallback(self) -> None:
+        import config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wdir = Path(tmp)
+            p_vj = wdir / infer_test.CHAMPION_E19_WEIGHTS[0]
+            p_vm = wdir / infer_test.CHAMPION_E19_WEIGHTS[1]
+            p_oad = wdir / infer_test.CHAMPION_E30_OAD_HEAD
+            p_vj.write_bytes(b"vj")
+            p_vm.write_bytes(b"vm")
+            p_oad.write_bytes(b"oad")
+
+            with patch.object(config, "WEIGHTS_DIR", wdir):
+                pair = infer_test.resolve_action_weights_list(None)
+                args_def = argparse.Namespace(
+                    weights=None, oad_head=None, oad_blend=1.0, threshold=None, no_oad=False
+                )
+                self.assertEqual(
+                    infer_test.resolve_default_oad_and_threshold(args_def, pair),
+                    (p_oad, 1.0, 0.65),
+                )
+
+                args_thr = argparse.Namespace(
+                    weights=None, oad_head=None, oad_blend=1.0, threshold=0.50, no_oad=False
+                )
+                self.assertEqual(
+                    infer_test.resolve_default_oad_and_threshold(args_thr, pair),
+                    (p_oad, 1.0, 0.50),
+                )
+
+                args_no_oad = argparse.Namespace(
+                    weights=None, oad_head=None, oad_blend=1.0, threshold=None, no_oad=True
+                )
+                self.assertEqual(
+                    infer_test.resolve_default_oad_and_threshold(args_no_oad, pair),
+                    (None, 1.0, 0.50),
+                )
+
+                args_exp = argparse.Namespace(
+                    weights=[str(p_vj), str(p_vm)],
+                    oad_head=None,
+                    oad_blend=1.0,
+                    threshold=None,
+                    no_oad=False,
+                )
+                self.assertEqual(
+                    infer_test.resolve_default_oad_and_threshold(args_exp, pair),
+                    (None, 1.0, 0.50),
+                )
+
+                p_oad.unlink()
+                self.assertEqual(
+                    infer_test.resolve_default_oad_and_threshold(args_def, pair),
+                    (None, 1.0, 0.50),
+                )
+
+        with tempfile.TemporaryDirectory() as tmp2:
+            wdir2 = Path(tmp2)
+            (wdir2 / infer_test.CHAMPION_E30_OAD_HEAD).write_bytes(b"oad")
+            p_other = wdir2 / "custom_backbone.pt"
+            p_other.write_bytes(b"bb")
+            with patch.object(config, "WEIGHTS_DIR", wdir2):
+                self.assertEqual(infer_test.resolve_action_weights(None), p_other)
 
 
 if __name__ == "__main__":

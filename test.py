@@ -1,8 +1,9 @@
 """Inferenza causale streaming per MIVIA-IWDD-500 (Fase 3 + gating opzionale Fase 4).
 
-Uso ufficiale (attiva automaticamente il campione E19: F1=0.8000, 1.158 GiB VRAM,
-zero flag extra quando entrambi i checkpoint sono in `weights/`):
-    python test.py --videos dataset/val/videos --results results_e19
+Uso ufficiale (attiva automaticamente il campione E30-lstr-mil-d48-065: F1=0.8283,
+D=1.610s, 1.158 GiB VRAM, zero flag extra quando tutti e tre i checkpoint sono in `weights/`;
+fallback automatico a E19 F1=0.8000 @0.50 se `weights/lstr_mil_d48_e19.pt` manca):
+    python test.py --videos dataset/val/videos --results results_e30
 """
 
 from __future__ import annotations
@@ -35,6 +36,8 @@ CHAMPION_E19_WEIGHTS = (
     "vjepa2_vitl_ssv2_v4_full.pt",
     "videomae_base_ssv2_v4_llrd_full.pt",
 )
+CHAMPION_E30_OAD_HEAD = "lstr_mil_d48_e19.pt"
+CHAMPION_E30_THRESHOLD = 0.65
 
 
 def resolve_action_weights(weights_arg: str | Path | None) -> Path:
@@ -57,7 +60,9 @@ def resolve_action_weights(weights_arg: str | Path | None) -> Path:
             return preferred
 
     candidates = sorted(
-        p for p in config.WEIGHTS_DIR.glob("*.pt") if not p.name.lower().startswith("yolo")
+        p
+        for p in config.WEIGHTS_DIR.glob("*.pt")
+        if not p.name.lower().startswith("yolo") and not p.name.lower().startswith("lstr")
     )
     if candidates:
         return candidates[0]
@@ -102,6 +107,31 @@ def resolve_default_inference_config(
     tta_zoom_only_first = bool(args.tta_zoom_only_first)
     use_fp16 = bool(args.fp16)
     return tta_zoom_weight, tta_zoom_only_first, use_fp16
+
+
+def resolve_default_oad_and_threshold(
+    args: argparse.Namespace,
+    weights_paths: list[Path],
+) -> tuple[Path | None, float, float]:
+    """Restituisce ``(oad_head_path, oad_blend, threshold)`` attivando E30 di default se disponibile."""
+    is_e19_pair = (
+        args.weights is None
+        and len(weights_paths) == 2
+        and tuple(p.name for p in weights_paths) == CHAMPION_E19_WEIGHTS
+    )
+    no_oad = bool(getattr(args, "no_oad", False))
+    default_oad_fp = config.WEIGHTS_DIR / CHAMPION_E30_OAD_HEAD
+
+    if args.oad_head is not None:
+        oad_path = Path(args.oad_head)
+        thr = float(config.THRESHOLD) if args.threshold is None else float(args.threshold)
+        return oad_path, float(args.oad_blend), thr
+    if is_e19_pair and not no_oad and default_oad_fp.is_file():
+        thr = CHAMPION_E30_THRESHOLD if args.threshold is None else float(args.threshold)
+        return default_oad_fp, float(args.oad_blend), thr
+
+    thr = float(config.THRESHOLD) if args.threshold is None else float(args.threshold)
+    return None, float(args.oad_blend), thr
 
 
 def _clip_to_tensor(
@@ -532,7 +562,12 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Pesi di voto per l'ensemble (stessa lunghezza di --weights, default uguali)",
     )
-    parser.add_argument("--threshold", type=float, default=config.THRESHOLD)
+    parser.add_argument(
+        "--threshold",
+        type=float,
+        default=None,
+        help="Soglia di decisione (default 0.65 con campione E30 auto-rilevato, altrimenti 0.50)",
+    )
     parser.add_argument("--persistence", type=int, default=config.PERSISTENCE_K)
     parser.add_argument("--smooth-prev", action="store_true", default=config.SMOOTH_PREV)
     parser.add_argument("--stride-sec", type=float, default=None)
@@ -611,6 +646,11 @@ def parse_args() -> argparse.Namespace:
         default=1.0,
         help="Peso blend OAD [0..1] (1.0=OAD puro, 0.5=50/50 E19+OAD)",
     )
+    parser.add_argument(
+        "--no-oad",
+        action="store_true",
+        help="Disabilita l'auto-attivazione della testa OAD E30 per usare E19 puro @0.50",
+    )
     parser.add_argument("--verbose", action="store_true", help="Stampa punteggi chunk per chunk")
     return parser.parse_args()
 
@@ -627,6 +667,7 @@ def main() -> None:
     )
     weights_paths = resolve_action_weights_list(args.weights)
     tta_zoom_weight, tta_zoom_only_first, use_fp16 = resolve_default_inference_config(args, weights_paths)
+    oad_head_path, oad_blend, eff_threshold = resolve_default_oad_and_threshold(args, weights_paths)
     if args.ensemble_weights is not None:
         if len(args.ensemble_weights) != len(weights_paths):
             raise ValueError(
@@ -650,12 +691,12 @@ def main() -> None:
     ensemble_arg = loaded_ensemble if len(loaded_ensemble) > 1 else None
 
     oad_head: CausalLSTRHead | None = None
-    if args.oad_head is not None:
+    if oad_head_path is not None:
         if len(loaded_ensemble) != 2:
             raise ValueError(
                 f"--oad-head richiede esattamente 2 modelli in ensemble, trovati {len(loaded_ensemble)}."
             )
-        oad_head, _ = load_oad_checkpoint(args.oad_head, device=device)
+        oad_head, _ = load_oad_checkpoint(oad_head_path, device=device)
 
     detector = None
     if args.use_yolo:
@@ -667,7 +708,7 @@ def main() -> None:
         )
 
     postprocessor = OnlineDumpingPostprocessor(
-        threshold=args.threshold,
+        threshold=eff_threshold,
         persistence_k=args.persistence,
         smooth_prev=args.smooth_prev,
         onset_rule=args.onset_rule,
@@ -701,7 +742,7 @@ def main() -> None:
             tta_zoom_boost=args.tta_zoom_boost,
             model_temps=args.temps,
             oad_head=oad_head,
-            oad_blend=args.oad_blend,
+            oad_blend=oad_blend,
         )
         out_txt = results_dir / f"{video_path.stem}.txt"
         with out_txt.open("w", encoding="utf-8") as f:
