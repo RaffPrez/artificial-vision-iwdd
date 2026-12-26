@@ -392,6 +392,7 @@ def main() -> None:
         if s in gt
     }
 
+    eval_thrs = (0.45, 0.50, 0.55, 0.60, 0.65, 0.70)
     print(f"\n=== BASELINE E19 (50/50 VJ[Z{args.zoom_weight:.2f}]+VM-v4, n={len(base_e19)}) ===")
     for thr in (0.45, 0.50, 0.55):
         print(" ", _row_day_night(f"E19 @{thr:.2f}", evaluate_pooled(base_e19, gt, thr)))
@@ -421,6 +422,22 @@ def main() -> None:
                 "rank_margin": 1.0, "label_smoothing": 0.03,
             },
         ),
+        (
+            "LSTR-MIL-prec",
+            {
+                "d_model": 32, "n_heads": 2, "short_window": 3, "dropout": 0.5, "max_delta": 1.2,
+                "wd": 5e-2, "w_bce": 0.8, "w_fa": 1.0, "w_early": 1.0, "w_pos_top1": 0.4, "w_rank": 0.4,
+                "rank_margin": 1.0, "label_smoothing": 0.03,
+            },
+        ),
+        (
+            "LSTR-MIL-gentle",
+            {
+                "d_model": 32, "n_heads": 2, "short_window": 3, "dropout": 0.5, "max_delta": 0.8,
+                "wd": 8e-2, "w_bce": 0.6, "w_fa": 1.2, "w_early": 1.2, "w_pos_top1": 0.3, "w_rank": 0.3,
+                "rank_margin": 1.0, "label_smoothing": 0.03,
+            },
+        ),
     ]
 
     report_variants: dict[str, Any] = {}
@@ -431,7 +448,7 @@ def main() -> None:
             name, data, gt, args.folds, args.seed, args.epochs, args.batch_videos, args.lr, device, cfg
         )
         rows = []
-        for thr in (0.45, 0.50, 0.55):
+        for thr in eval_thrs:
             evals = evaluate_pooled(oof, gt, thr)
             print(" ", _row_day_night(f"{name} @{thr:.2f}", evals))
             m = _metrics(evals)
@@ -442,11 +459,48 @@ def main() -> None:
                 best_cand = cand
         report_variants[name] = {"config": cfg, "rows": rows}
 
+    best_blend_cand: tuple[tuple[float, float], str, Chunks, float] | None = None
+    if best_cand is not None:
+        best_lstr_name, best_lstr_oof = best_cand[1], best_cand[2]
+        blend_e19_oad: Chunks = {
+            s: [
+                (
+                    float(base_e19[s][i][0]),
+                    float(base_e19[s][i][1]),
+                    0.5 * float(base_e19[s][i][2]) + 0.5 * float(best_lstr_oof[s][i][2]),
+                )
+                for i in range(min(len(base_e19[s]), len(best_lstr_oof[s])))
+            ]
+            for s in sorted(set(base_e19) & set(best_lstr_oof))
+        }
+        print(f"\n=== BLEND 50/50 E19 + {best_lstr_name} ===")
+        blend_rows = []
+        for thr in (0.45, 0.50, 0.55, 0.60):
+            evals = evaluate_pooled(blend_e19_oad, gt, thr)
+            print(" ", _row_day_night(f"E19+{best_lstr_name} @{thr:.2f}", evals))
+            m = _metrics(evals)
+            blend_rows.append({"threshold": thr, "metrics": m})
+            d_val = float(m["delay_abs_mean"]) if m["delay_abs_mean"] is not None else 99.0
+            cand = ((float(m["f1"]), -d_val), f"E19+{best_lstr_name}", blend_e19_oad, thr)
+            if best_blend_cand is None or cand[0] > best_blend_cand[0]:
+                best_blend_cand = cand
+        report_variants[f"blend_E19_{best_lstr_name}"] = {"rows": blend_rows}
+
     base_sum = _detailed_summary("Baseline E19 (50/50)", base_e19, gt, fold_of, args.folds, 0.50, args.bootstrap)
     best_sum = None
     if best_cand is not None:
         best_sum = _detailed_summary(
             f"Miglior OAD ({best_cand[1]})", best_cand[2], gt, fold_of, args.folds, best_cand[3], args.bootstrap
+        )
+    if best_blend_cand is not None and (best_cand is None or best_blend_cand[0] > best_cand[0]):
+        best_sum = _detailed_summary(
+            f"Miglior Blend ({best_blend_cand[1]})",
+            best_blend_cand[2],
+            gt,
+            fold_of,
+            args.folds,
+            best_blend_cand[3],
+            args.bootstrap,
         )
 
     out_fp = Path("results_cv/oad_e19_cv_report.json")
