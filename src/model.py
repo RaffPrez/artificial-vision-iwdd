@@ -1,7 +1,8 @@
 """Factory modelli di Action Recognition, fine-tuning a 2 stadi e checkpoint offline.
 
 Supporta: r2plus1d_18, s3d, mc3_18, r3d_18, mvit_v2_s, swin3d_t, swin3d_s, swin3d_b,
-dual_s3d_r2p1d, videomae_large_k400, videomae_base_ssv2, vjepa2_vitl_ssv2, timesformer_hr_ssv2.
+dual_s3d_r2p1d, videomae_large_k400, videomae_base_ssv2, vjepa2_vitl_ssv2, timesformer_hr_ssv2,
+dinov2_base_temporal, siglip_base_temporal.
 """
 
 from __future__ import annotations
@@ -24,6 +25,8 @@ MVIT_MEAN = (0.45, 0.45, 0.45)
 MVIT_STD = (0.225, 0.225, 0.225)
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
+SIGLIP_MEAN = (0.5, 0.5, 0.5)
+SIGLIP_STD = (0.5, 0.5, 0.5)
 SWIN3D_MEAN = IMAGENET_MEAN
 SWIN3D_STD = IMAGENET_STD
 
@@ -163,6 +166,26 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         std=MVIT_STD,
         family="timesformer",
         hf_repo="facebook/timesformer-hr-finetuned-ssv2",
+    ),
+    "dinov2_base_temporal": ModelSpec(
+        builder=None,
+        weights=None,
+        head_attr="head",
+        img_size=224,
+        mean=IMAGENET_MEAN,
+        std=IMAGENET_STD,
+        family="dinov2_temporal",
+        hf_repo="facebook/dinov2-base",
+    ),
+    "siglip_base_temporal": ModelSpec(
+        builder=None,
+        weights=None,
+        head_attr="head",
+        img_size=224,
+        mean=SIGLIP_MEAN,
+        std=SIGLIP_STD,
+        family="siglip_temporal",
+        hf_repo="google/siglip-base-patch16-224",
     ),
 }
 
@@ -444,6 +467,71 @@ def _set_vjepa2_grad_checkpointing(model: nn.Module, enabled: bool) -> None:
 def _set_timesformer_grad_checkpointing(model: nn.Module, enabled: bool) -> None:
     """Abilita/disabilita gradient checkpointing non-reentrant su TimeSformer."""
     _set_hf_grad_checkpointing(getattr(model, "timesformer", None), enabled)
+
+
+def _set_vision_grad_checkpointing(model: nn.Module, enabled: bool) -> None:
+    """Abilita/disabilita gradient checkpointing non-reentrant su backbone immagine (DINOv2/SigLIP)."""
+    _set_hf_grad_checkpointing(getattr(model, "vision", None), enabled)
+
+
+def _default_dinov2_config_dict() -> dict[str, Any]:
+    """Configurazione di fallback offline per DINOv2-Base (224x224, patch 14)."""
+    return {
+        "image_size": 224,
+        "patch_size": 14,
+        "num_channels": 3,
+        "hidden_size": 768,
+        "num_hidden_layers": 12,
+        "num_attention_heads": 12,
+    }
+
+
+def _default_siglip_config_dict() -> dict[str, Any]:
+    """Configurazione di fallback offline per SigLIP-Base (224x224, patch 16)."""
+    return {
+        "image_size": 224,
+        "patch_size": 16,
+        "num_channels": 3,
+        "hidden_size": 768,
+        "num_hidden_layers": 12,
+        "num_attention_heads": 12,
+        "intermediate_size": 3072,
+    }
+
+
+def _vision_encoder_layers(vision: nn.Module) -> nn.ModuleList:
+    """Restituisce i layer dell'encoder per Dinov2Model o SiglipVisionModel."""
+    encoder = getattr(vision, "encoder", None)
+    if encoder is not None:
+        layers = getattr(encoder, "layer", None)
+        if layers is None:
+            layers = getattr(encoder, "layers", None)
+        if layers is not None:
+            return layers
+    vm = getattr(vision, "vision_model", None)
+    vm_enc = getattr(vm, "encoder", None)
+    if vm_enc is not None:
+        layers = getattr(vm_enc, "layers", None)
+        if layers is None:
+            layers = getattr(vm_enc, "layer", None)
+        if layers is not None:
+            return layers
+    return nn.ModuleList()
+
+
+def _vision_post_modules(vision: nn.Module) -> list[nn.Module]:
+    """Restituisce layernorm/head finali di Dinov2Model o SiglipVisionModel."""
+    mods: list[nn.Module] = []
+    ln = getattr(vision, "layernorm", None)
+    if ln is not None:
+        mods.append(ln)
+    vm = getattr(vision, "vision_model", None)
+    if vm is not None:
+        for attr in ("post_layernorm", "head"):
+            m = getattr(vm, attr, None)
+            if m is not None:
+                mods.append(m)
+    return mods
 
 
 def _default_timesformer_config_dict(model_name: str) -> dict[str, Any]:
@@ -741,6 +829,141 @@ class TimesformerActionModel(nn.Module):
         return self.head(self.extract_features(x))
 
 
+class ImageBackboneTemporalActionModel(nn.Module):
+    """Adattatore temporale + Semantic Patch Change su backbone immagine foundation (DINOv2 / SigLIP)."""
+
+    def __init__(
+        self,
+        model_name: str,
+        family: str,
+        hf_repo: str | None,
+        pretrained: bool = True,
+        num_classes: int = 1,
+        dropout: float = 0.3,
+        hf_config: dict[str, Any] | None = None,
+        temporal_dim: int = 256,
+        frame_stride: int = 2,
+    ) -> None:
+        super().__init__()
+        self.model_name = model_name
+        self.family = family
+        self.hf_repo = hf_repo
+        self.frame_stride = max(1, int(frame_stride))
+        self.temporal_dim = int(temporal_dim)
+
+        try:
+            if family == "dinov2_temporal":
+                from transformers import Dinov2Config, Dinov2Model
+
+                if pretrained:
+                    if not hf_repo:
+                        raise ValueError(f"hf_repo mancante per '{model_name}'.")
+                    self.vision = Dinov2Model.from_pretrained(hf_repo)
+                else:
+                    cfg_dict = dict(hf_config) if hf_config is not None else _default_dinov2_config_dict()
+                    self.vision = Dinov2Model(Dinov2Config.from_dict(cfg_dict))
+            elif family == "siglip_temporal":
+                from transformers import SiglipVisionConfig, SiglipVisionModel
+
+                if pretrained:
+                    if not hf_repo:
+                        raise ValueError(f"hf_repo mancante per '{model_name}'.")
+                    self.vision = SiglipVisionModel.from_pretrained(hf_repo)
+                else:
+                    cfg_dict = dict(hf_config) if hf_config is not None else _default_siglip_config_dict()
+                    self.vision = SiglipVisionModel(SiglipVisionConfig.from_dict(cfg_dict))
+            else:
+                raise ValueError(f"Famiglia vision temporale non supportata: {family!r}")
+        except ImportError as exc:
+            raise ImportError(
+                "Pacchetto `transformers` mancante. Installalo con: pip install -U transformers"
+            ) from exc
+
+        self.hidden_size = int(self.vision.config.hidden_size)
+        self.frame_proj = nn.Sequential(
+            nn.Linear(2 * self.hidden_size + 2, self.temporal_dim),
+            nn.LayerNorm(self.temporal_dim),
+            nn.GELU(),
+            nn.Dropout(p=dropout),
+        )
+        self.pos_emb = nn.Parameter(torch.zeros(1, 32, self.temporal_dim))
+        nn.init.trunc_normal_(self.pos_emb, std=0.02)
+        enc_layer = nn.TransformerEncoderLayer(
+            d_model=self.temporal_dim,
+            nhead=4,
+            dim_feedforward=self.temporal_dim * 2,
+            dropout=dropout,
+            activation="gelu",
+            batch_first=True,
+            norm_first=True,
+        )
+        self.temporal_encoder = nn.TransformerEncoder(enc_layer, num_layers=2)
+        self.temporal_norm = nn.LayerNorm(self.temporal_dim)
+        self.attn_pool = nn.Linear(self.temporal_dim, 1)
+        self.head = nn.Sequential(
+            nn.Dropout(p=dropout),
+            nn.Linear(self.temporal_dim, num_classes),
+        )
+
+    def train(self, mode: bool = True) -> "ImageBackboneTemporalActionModel":
+        """Mantiene in eval() backbone vision, embeddings e blocchi congelati."""
+        super().train(mode)
+        if mode:
+            _freeze_eval_if_no_grad(self.vision)
+            emb = getattr(self.vision, "embeddings", None)
+            if emb is not None:
+                _freeze_eval_if_no_grad(emb)
+            vm = getattr(self.vision, "vision_model", None)
+            if vm is not None:
+                vm_emb = getattr(vm, "embeddings", None)
+                if vm_emb is not None:
+                    _freeze_eval_if_no_grad(vm_emb)
+            for block in _vision_encoder_layers(self.vision):
+                _freeze_eval_if_no_grad(block)
+        return self
+
+    def extract_features(self, x: torch.Tensor) -> torch.Tensor:
+        """Estrae feature temporali `(B, temporal_dim)` con Semantic Patch Change rispetto al frame 0."""
+        x_sub = x[:, :, :: self.frame_stride, :, :]
+        bsz, ch, t_sub, height, width = x_sub.shape
+        px = x_sub.permute(0, 2, 1, 3, 4).reshape(bsz * t_sub, ch, height, width).contiguous()
+
+        enc_grad = torch.is_grad_enabled() and (
+            x.requires_grad or any(p.requires_grad for p in self.vision.parameters())
+        )
+        with torch.set_grad_enabled(enc_grad):
+            out = self.vision(pixel_values=px)
+
+        seq = out.last_hidden_state if hasattr(out, "last_hidden_state") else out[0]
+        if self.family == "dinov2_temporal":
+            g_flat = seq[:, 0]
+            p_flat = seq[:, 1:] if seq.size(1) > 1 else seq
+        else:
+            pooled = getattr(out, "pooler_output", None)
+            g_flat = pooled if pooled is not None else seq.mean(dim=1)
+            p_flat = seq
+
+        g_tok = g_flat.reshape(bsz, t_sub, self.hidden_size)
+        n_patches = p_flat.size(1)
+        p_tok = p_flat.reshape(bsz, t_sub, n_patches, self.hidden_size)
+
+        p_norm = F.normalize(p_tok.float(), dim=-1)
+        diff0 = (1.0 - (p_norm * p_norm[:, :1]).sum(dim=-1)).clamp(0.0, 2.0)
+        diff_mean = diff0.mean(dim=-1, keepdim=True).to(dtype=g_tok.dtype)
+        k_top = min(8, n_patches)
+        diff_top = diff0.topk(k_top, dim=-1).values.mean(dim=-1, keepdim=True).to(dtype=g_tok.dtype)
+
+        delta_g = g_tok - g_tok[:, :1, :]
+        fused = torch.cat([g_tok, delta_g, diff_mean, diff_top], dim=-1)
+        h = self.frame_proj(fused) + self.pos_emb[:, :t_sub, :]
+        h = self.temporal_norm(self.temporal_encoder(h))
+        weights = torch.softmax(self.attn_pool(h), dim=1)
+        return (h * weights).sum(dim=1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.head(self.extract_features(x))
+
+
 def get_model_spec(name: str) -> ModelSpec:
     """Restituisce le specifiche di default (input size, mean, std) per il modello."""
     if name not in MODEL_REGISTRY:
@@ -787,7 +1010,7 @@ def get_feature_dim(model: nn.Module, model_name: str) -> int:
         return int(model.classifier[1].in_channels)
     if spec.family == "video_resnet":
         return int(model.fc[1].in_features)
-    if spec.family in ("mvit", "swin3d", "videomae", "vjepa2", "timesformer"):
+    if spec.family in ("mvit", "swin3d", "videomae", "vjepa2", "timesformer", "dinov2_temporal", "siglip_temporal"):
         return int(model.head[1].in_features)
     raise ValueError(f"Estrazione feature non supportata per la famiglia '{spec.family}'.")
 
@@ -826,7 +1049,7 @@ def extract_features_and_logit(
         h = h.permute(0, 4, 1, 2, 3)
         feat = torch.flatten(model.avgpool(h), 1)
         return feat, model.head(feat)
-    if spec.family in ("videomae", "vjepa2", "timesformer"):
+    if spec.family in ("videomae", "vjepa2", "timesformer", "dinov2_temporal", "siglip_temporal"):
         feat = model.extract_features(x)
         return feat, model.head(feat)
     raise ValueError(f"Estrazione feature non supportata per la famiglia '{spec.family}'.")
@@ -884,6 +1107,16 @@ def build_action_model(
             dropout=dropout,
             hf_config=hf_config,
         )
+    if spec.family in ("dinov2_temporal", "siglip_temporal"):
+        return ImageBackboneTemporalActionModel(
+            model_name=name,
+            family=spec.family,
+            hf_repo=spec.hf_repo,
+            pretrained=pretrained,
+            num_classes=num_classes,
+            dropout=dropout,
+            hf_config=hf_config,
+        )
     weights = spec.weights if pretrained else None
     model = spec.builder(weights=weights)
     _replace_head(model, spec, num_classes=num_classes, dropout=dropout)
@@ -918,6 +1151,8 @@ def set_trainable_stage(
             _set_vjepa2_grad_checkpointing(model, True)
         elif spec.family == "timesformer":
             _set_timesformer_grad_checkpointing(model, True)
+        elif spec.family in ("dinov2_temporal", "siglip_temporal"):
+            _set_vision_grad_checkpointing(model, True)
         return
 
     if stage not in ("head", "partial"):
@@ -930,6 +1165,13 @@ def set_trainable_stage(
     elif spec.family == "swin3d" and hasattr(model, "norm"):
         _set_module_grad(model.norm, True)
 
+    if spec.family in ("dinov2_temporal", "siglip_temporal"):
+        _set_module_grad(model.frame_proj, True)
+        model.pos_emb.requires_grad = True
+        _set_module_grad(model.temporal_encoder, True)
+        _set_module_grad(model.temporal_norm, True)
+        _set_module_grad(model.attn_pool, True)
+
     if stage == "head":
         if spec.family == "videomae":
             _set_videomae_grad_checkpointing(model, False)
@@ -937,6 +1179,8 @@ def set_trainable_stage(
             _set_vjepa2_grad_checkpointing(model, False)
         elif spec.family == "timesformer":
             _set_timesformer_grad_checkpointing(model, False)
+        elif spec.family in ("dinov2_temporal", "siglip_temporal"):
+            _set_vision_grad_checkpointing(model, False)
         return
 
     if spec.family == "video_resnet":
@@ -1005,6 +1249,18 @@ def set_trainable_stage(
         if getattr(model.timesformer, "layernorm", None) is not None:
             _set_module_grad(model.timesformer.layernorm, True)
         _set_timesformer_grad_checkpointing(model, True)
+    elif spec.family in ("dinov2_temporal", "siglip_temporal"):
+        layers = _vision_encoder_layers(model.vision)
+        n_req = 4 if unfreeze_blocks is None else max(0, int(unfreeze_blocks))
+        if n_req > 0 and len(layers) > 0:
+            n_unfreeze = min(n_req, len(layers))
+            for block in layers[-n_unfreeze:]:
+                _set_module_grad(block, True)
+            for mod in _vision_post_modules(model.vision):
+                _set_module_grad(mod, True)
+            _set_vision_grad_checkpointing(model, True)
+        else:
+            _set_vision_grad_checkpointing(model, False)
 
 
 def get_optimizer_param_groups(
@@ -1018,13 +1274,18 @@ def get_optimizer_param_groups(
     """Costruisce i param_groups per AdamW con LR differenziato backbone/testa (e opzionale LLRD)."""
     spec = get_model_spec(model_name)
     head_prefix = f"{spec.head_attr}."
-    use_llrd = spec.family in ("videomae", "vjepa2", "timesformer") and 0.0 < float(layer_decay) < 1.0
+    use_llrd = (
+        spec.family in ("videomae", "vjepa2", "timesformer", "dinov2_temporal", "siglip_temporal")
+        and 0.0 < float(layer_decay) < 1.0
+    )
     if not use_llrd:
         n_layers = 0
     elif spec.family == "videomae":
         n_layers = len(model.videomae.encoder.layer)
     elif spec.family == "timesformer":
         n_layers = len(model.timesformer.encoder.layer)
+    elif spec.family in ("dinov2_temporal", "siglip_temporal"):
+        n_layers = len(_vision_encoder_layers(model.vision))
     else:
         n_layers = len(_vjepa2_encoder_layers(model))
 
@@ -1036,6 +1297,13 @@ def get_optimizer_param_groups(
             param_name.startswith(head_prefix)
             or (spec.family == "videomae" and param_name.startswith("fc_norm."))
             or (spec.family == "swin3d" and param_name.startswith("norm."))
+            or (
+                spec.family in ("dinov2_temporal", "siglip_temporal")
+                and (
+                    param_name == "pos_emb"
+                    or param_name.startswith(("frame_proj.", "temporal_encoder.", "temporal_norm.", "attn_pool."))
+                )
+            )
         )
         if is_head:
             lr = head_lr
@@ -1072,10 +1340,26 @@ def get_optimizer_param_groups(
             lr = float(backbone_lr) * (float(layer_decay) ** n_layers)
         elif use_llrd and spec.family == "timesformer" and param_name.startswith("timesformer.layernorm."):
             lr = float(backbone_lr)
+        elif use_llrd and spec.family in ("dinov2_temporal", "siglip_temporal") and param_name.startswith("vision.encoder.layer."):
+            layer_idx = int(param_name.split(".")[3])
+            depth = max(0, (n_layers - 1) - layer_idx)
+            lr = float(backbone_lr) * (float(layer_decay) ** depth)
+        elif use_llrd and spec.family in ("dinov2_temporal", "siglip_temporal") and param_name.startswith("vision.vision_model.encoder.layers."):
+            layer_idx = int(param_name.split(".")[4])
+            depth = max(0, (n_layers - 1) - layer_idx)
+            lr = float(backbone_lr) * (float(layer_decay) ** depth)
+        elif use_llrd and spec.family in ("dinov2_temporal", "siglip_temporal") and param_name.startswith(
+            ("vision.embeddings.", "vision.vision_model.embeddings.")
+        ):
+            lr = float(backbone_lr) * (float(layer_decay) ** n_layers)
+        elif use_llrd and spec.family in ("dinov2_temporal", "siglip_temporal") and param_name.startswith(
+            ("vision.layernorm.", "vision.vision_model.post_layernorm.", "vision.vision_model.head.")
+        ):
+            lr = float(backbone_lr)
         else:
             lr = float(backbone_lr)
-        # Bias e parametri di normalizzazione (1D) senza weight decay
-        wd = 0.0 if (param.ndim <= 1 or param_name.endswith(".bias")) else weight_decay
+        # Bias, positional embeddings e parametri di normalizzazione (1D) senza weight decay
+        wd = 0.0 if (param.ndim <= 1 or param_name.endswith(".bias") or param_name == "pos_emb") else weight_decay
         buckets.setdefault((lr, wd), []).append(param)
 
     return [
@@ -1133,6 +1417,8 @@ def save_checkpoint(
         payload["hf_config"] = _sanitize_for_checkpoint(base.vjepa2.config.to_dict())
     elif hasattr(base, "timesformer") and hasattr(base.timesformer, "config"):
         payload["hf_config"] = _sanitize_for_checkpoint(base.timesformer.config.to_dict())
+    elif hasattr(base, "vision") and hasattr(base.vision, "config"):
+        payload["hf_config"] = _sanitize_for_checkpoint(base.vision.config.to_dict())
     if extra:
         payload["extra"] = _sanitize_for_checkpoint(extra)
     torch.save(payload, out_path)
