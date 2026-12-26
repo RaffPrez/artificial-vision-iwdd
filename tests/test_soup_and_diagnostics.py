@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import argparse
 import random
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import cv2
 import numpy as np
@@ -21,7 +23,13 @@ from eval_oof_diagnostics import (
 )
 from src.dataset import VideoRecord, _build_clip_samples, _sample_t_start
 from src.model import build_action_model, load_checkpoint, save_checkpoint
-from test import _apply_temperature, analyze_video_streaming
+from test import (
+    CHAMPION_E19_WEIGHTS,
+    _apply_temperature,
+    analyze_video_streaming,
+    resolve_action_weights_list,
+    resolve_default_inference_config,
+)
 from src.postprocess import OnlineDumpingPostprocessor
 
 
@@ -166,6 +174,40 @@ class TestSoupAndDiagnostics(unittest.TestCase):
 
         self.assertEqual(f"{5.0:g}", "5")
         self.assertEqual(f"{3.0:g}", "3")
+
+    def test_default_champion_e19_resolution(self) -> None:
+        import config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wdir = Path(tmp)
+            p_vj = wdir / CHAMPION_E19_WEIGHTS[0]
+            p_vm = wdir / CHAMPION_E19_WEIGHTS[1]
+            p_vj.write_bytes(b"vj")
+            p_vm.write_bytes(b"vm")
+
+            with patch.object(config, "WEIGHTS_DIR", wdir):
+                resolved = resolve_action_weights_list(None)
+                self.assertEqual([p.name for p in resolved], list(CHAMPION_E19_WEIGHTS))
+
+            args_def = argparse.Namespace(
+                weights=None, tta_zoom_weight=None, tta_zoom_only_first=False, fp16=False, no_fp16=False
+            )
+            self.assertEqual(resolve_default_inference_config(args_def, resolved), (0.25, True, True))
+
+            args_nofp16 = argparse.Namespace(
+                weights=None, tta_zoom_weight=None, tta_zoom_only_first=False, fp16=False, no_fp16=True
+            )
+            self.assertEqual(resolve_default_inference_config(args_nofp16, resolved), (0.25, True, False))
+
+            args_exp = argparse.Namespace(
+                weights=[str(p_vj)], tta_zoom_weight=None, tta_zoom_only_first=False, fp16=False, no_fp16=False
+            )
+            self.assertEqual(resolve_default_inference_config(args_exp, [p_vj]), (0.0, False, False))
+
+            args_exp_ovr = argparse.Namespace(
+                weights=[str(p_vj)], tta_zoom_weight=0.35, tta_zoom_only_first=False, fp16=True, no_fp16=False
+            )
+            self.assertEqual(resolve_default_inference_config(args_exp_ovr, [p_vj]), (0.35, False, True))
 
 
 if __name__ == "__main__":

@@ -1,7 +1,8 @@
 """Inferenza causale streaming per MIVIA-IWDD-500 (Fase 3 + gating opzionale Fase 4).
 
-Uso ufficiale:
-    python test.py --videos dataset/val/videos --results results_v1
+Uso ufficiale (attiva automaticamente il campione E19: F1=0.8000, 1.158 GiB VRAM,
+zero flag extra quando entrambi i checkpoint sono in `weights/`):
+    python test.py --videos dataset/val/videos --results results_e19
 """
 
 from __future__ import annotations
@@ -28,6 +29,12 @@ from src.tta_zoom import (
 )
 
 
+CHAMPION_E19_WEIGHTS = (
+    "vjepa2_vitl_ssv2_v4_full.pt",
+    "videomae_base_ssv2_v4_llrd_full.pt",
+)
+
+
 def resolve_action_weights(weights_arg: str | Path | None) -> Path:
     """Trova il checkpoint del modello action in weights/ (senza scaricare nulla)."""
     if weights_arg is not None:
@@ -36,7 +43,13 @@ def resolve_action_weights(weights_arg: str | Path | None) -> Path:
             raise FileNotFoundError(f"Checkpoint non trovato: {p}")
         return p
 
-    for name in ("s3d_v2.pt", "r2plus1d_v2.pt", "r2plus1d_v1.pt"):
+    for name in (
+        "vjepa2_vitl_ssv2_v4_full.pt",
+        "videomae_base_ssv2_v4_llrd_full.pt",
+        "s3d_v2.pt",
+        "r2plus1d_v2.pt",
+        "r2plus1d_v1.pt",
+    ):
         preferred = config.WEIGHTS_DIR / name
         if preferred.is_file():
             return preferred
@@ -56,14 +69,37 @@ def resolve_action_weights(weights_arg: str | Path | None) -> Path:
 def resolve_action_weights_list(
     weights_arg: list[str] | str | Path | None,
 ) -> list[Path]:
-    """Risolve uno o piu' checkpoint action (supporta singolo modello o ensemble)."""
-    if weights_arg is None:
+    """Risolve uno o piu' checkpoint action (auto-rileva il campione E19 se entrambi presenti)."""
+    if weights_arg is None or (isinstance(weights_arg, list) and len(weights_arg) == 0):
+        champ = [config.WEIGHTS_DIR / name for name in CHAMPION_E19_WEIGHTS]
+        if all(p.is_file() for p in champ):
+            return champ
         return [resolve_action_weights(None)]
     if isinstance(weights_arg, (str, Path)):
         return [resolve_action_weights(weights_arg)]
-    if len(weights_arg) == 0:
-        return [resolve_action_weights(None)]
     return [resolve_action_weights(w) for w in weights_arg]
+
+
+def resolve_default_inference_config(
+    args: argparse.Namespace,
+    weights_paths: list[Path],
+) -> tuple[float, bool, bool]:
+    """Restituisce `(tta_zoom_weight, tta_zoom_only_first, use_fp16)` rispettando il default E19."""
+    is_champion_default = (
+        args.weights is None
+        and len(weights_paths) == 2
+        and tuple(p.name for p in weights_paths) == CHAMPION_E19_WEIGHTS
+    )
+    if is_champion_default:
+        tta_zoom_weight = 0.25 if args.tta_zoom_weight is None else float(args.tta_zoom_weight)
+        tta_zoom_only_first = True if args.tta_zoom_weight is None else bool(args.tta_zoom_only_first)
+        use_fp16 = not bool(getattr(args, "no_fp16", False))
+        return tta_zoom_weight, tta_zoom_only_first, use_fp16
+
+    tta_zoom_weight = 0.0 if args.tta_zoom_weight is None else float(args.tta_zoom_weight)
+    tta_zoom_only_first = bool(args.tta_zoom_only_first)
+    use_fp16 = bool(args.fp16)
+    return tta_zoom_weight, tta_zoom_only_first, use_fp16
 
 
 def _clip_to_tensor(
@@ -427,8 +463,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--tta-zoom-weight",
         type=float,
-        default=0.0,
-        help="Peso Motion-Zoom 2x + Causal Flip-TTA (0=off, es. 0.25)",
+        default=None,
+        help="Peso Motion-Zoom 2x + Causal Flip-TTA (default 0.25 con campione E19 auto-rilevato, altrimenti 0.0)",
     )
     parser.add_argument(
         "--tta-zoom-boost",
@@ -465,6 +501,11 @@ def parse_args() -> argparse.Namespace:
         help="Carica i checkpoint in float16 su CUDA per dimezzare la VRAM di inferenza (es. V-JEPA 2)",
     )
     parser.add_argument(
+        "--no-fp16",
+        action="store_true",
+        help="Forza FP32 anche con il campione E19 di default",
+    )
+    parser.add_argument(
         "--temps",
         type=float,
         nargs="+",
@@ -486,6 +527,7 @@ def main() -> None:
         else ("mps" if torch.backends.mps.is_available() else "cpu")
     )
     weights_paths = resolve_action_weights_list(args.weights)
+    tta_zoom_weight, tta_zoom_only_first, use_fp16 = resolve_default_inference_config(args, weights_paths)
     if args.ensemble_weights is not None:
         if len(args.ensemble_weights) != len(weights_paths):
             raise ValueError(
@@ -502,7 +544,7 @@ def main() -> None:
 
     loaded_ensemble: list[tuple[torch.nn.Module, dict[str, Any], float]] = []
     for wp, ew in zip(weights_paths, ens_weights):
-        m, m_meta = load_checkpoint(wp, device=device, half=args.fp16)
+        m, m_meta = load_checkpoint(wp, device=device, half=use_fp16)
         loaded_ensemble.append((m, m_meta, ew))
 
     model, meta = loaded_ensemble[0][0], loaded_ensemble[0][1]
@@ -542,8 +584,8 @@ def main() -> None:
             stride_sec=args.stride_sec,
             verbose=args.verbose,
             ensemble=ensemble_arg,
-            tta_zoom_weight=args.tta_zoom_weight,
-            tta_zoom_only_first=args.tta_zoom_only_first,
+            tta_zoom_weight=tta_zoom_weight,
+            tta_zoom_only_first=tta_zoom_only_first,
             zoom_frac=args.zoom_frac,
             zoom_gate=args.zoom_gate,
             luma_gate=args.luma_gate,
