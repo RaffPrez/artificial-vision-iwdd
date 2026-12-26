@@ -33,10 +33,38 @@ import eval as ev
 from run_cv import _metrics, evaluate_pooled, make_stratified_folds
 from src.dataset import load_video_records
 from src.model import extract_features_and_logit, load_checkpoint
-from src.oad_head import CausalLSTRHead, compute_oad_mil_loss
+from src.oad_head import CausalLSTRHead, compute_oad_mil_loss, save_oad_checkpoint
 from src.tta_zoom import combine_tta_zoom_prob
 
 Chunks = dict[str, list[tuple[float, float, float]]]
+
+OAD_VARIANTS: dict[str, dict[str, Any]] = {
+    "LSTR-BCE": {
+        "d_model": 48, "n_heads": 2, "short_window": 3, "dropout": 0.4, "max_delta": 2.0,
+        "wd": 2e-2, "w_bce": 1.0, "w_fa": 0.0, "w_early": 0.0, "w_pos_top1": 0.0, "w_rank": 0.0,
+        "rank_margin": 1.0, "label_smoothing": 0.03,
+    },
+    "LSTR-MIL-d48": {
+        "d_model": 48, "n_heads": 2, "short_window": 3, "dropout": 0.4, "max_delta": 2.0,
+        "wd": 2e-2, "w_bce": 1.0, "w_fa": 0.5, "w_early": 0.5, "w_pos_top1": 0.5, "w_rank": 0.3,
+        "rank_margin": 1.0, "label_smoothing": 0.03,
+    },
+    "LSTR-MIL-d32": {
+        "d_model": 32, "n_heads": 2, "short_window": 3, "dropout": 0.5, "max_delta": 2.0,
+        "wd": 5e-2, "w_bce": 1.0, "w_fa": 0.5, "w_early": 0.5, "w_pos_top1": 0.5, "w_rank": 0.3,
+        "rank_margin": 1.0, "label_smoothing": 0.03,
+    },
+    "LSTR-MIL-prec": {
+        "d_model": 32, "n_heads": 2, "short_window": 3, "dropout": 0.5, "max_delta": 1.2,
+        "wd": 5e-2, "w_bce": 0.8, "w_fa": 1.0, "w_early": 1.0, "w_pos_top1": 0.4, "w_rank": 0.4,
+        "rank_margin": 1.0, "label_smoothing": 0.03,
+    },
+    "LSTR-MIL-gentle": {
+        "d_model": 32, "n_heads": 2, "short_window": 3, "dropout": 0.5, "max_delta": 0.8,
+        "wd": 8e-2, "w_bce": 0.6, "w_fa": 1.2, "w_early": 1.2, "w_pos_top1": 0.3, "w_rank": 0.3,
+        "rank_margin": 1.0, "label_smoothing": 0.03,
+    },
+}
 
 
 def _prob_to_logit(p: float, eps: float = 1e-6) -> float:
@@ -224,6 +252,162 @@ def extract_or_load_oad_features(
     return cache
 
 
+def train_oad_model(
+    tr_stems: list[str],
+    data: dict[str, dict[str, Any]],
+    gt: dict[str, Any],
+    dim_a: int,
+    dim_b: int,
+    seed: int,
+    epochs: int,
+    batch_videos: int,
+    lr: float,
+    device: torch.device,
+    cfg: dict[str, Any],
+    verbose: bool = False,
+) -> CausalLSTRHead:
+    """Addestra un modello ``CausalLSTRHead`` con EMA 0.95 su ``tr_stems`` e lo restituisce in eval."""
+    torch.manual_seed(seed)
+    rng = random.Random(seed)
+
+    model = CausalLSTRHead(
+        dim_a=dim_a,
+        dim_b=dim_b,
+        d_model=int(cfg["d_model"]),
+        n_heads=int(cfg["n_heads"]),
+        short_window=int(cfg["short_window"]),
+        dropout=float(cfg["dropout"]),
+        max_delta=float(cfg["max_delta"]),
+    ).to(device)
+    ema_state = copy.deepcopy(model.state_dict())
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=float(cfg["wd"]))
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs), eta_min=1e-5)
+
+    for ep in range(1, epochs + 1):
+        model.train()
+        order = list(tr_stems)
+        rng.shuffle(order)
+        loss_sum = 0.0
+        n_steps = 0
+        for i in range(0, len(order), batch_videos):
+            batch_stems = order[i : i + batch_videos]
+            opt.zero_grad(set_to_none=True)
+            seq_logits: list[torch.Tensor] = []
+            seq_meta: list[dict[str, Any]] = []
+            for s in batch_stems:
+                item = data[s]
+                fa = item["feat_vj"].to(device=device, dtype=torch.float32).unsqueeze(0)
+                fb = item["feat_vm"].to(device=device, dtype=torch.float32).unsqueeze(0)
+                za = torch.tensor(
+                    [_prob_to_logit(float(p)) for p in item["p_vj"].tolist()],
+                    device=device,
+                    dtype=torch.float32,
+                ).unsqueeze(0)
+                zb = torch.tensor(
+                    [_prob_to_logit(float(p)) for p in item["p_vm"].tolist()],
+                    device=device,
+                    dtype=torch.float32,
+                ).unsqueeze(0)
+                z_out = model(fa, fb, za, zb).squeeze(0)
+                info = gt[s]
+                is_pos = str(info.get("label", "false")).lower() == "true"
+                seq_logits.append(z_out)
+                seq_meta.append(
+                    {
+                        "t_starts": item["t_starts"],
+                        "t_ends": item["t_ends"],
+                        "is_pos": is_pos,
+                        "onset": float(info.get("timestamp", -1.0)) if is_pos else -1.0,
+                    }
+                )
+            loss = compute_oad_mil_loss(
+                seq_logits,
+                seq_meta,
+                w_bce=float(cfg["w_bce"]),
+                w_fa=float(cfg["w_fa"]),
+                w_early=float(cfg["w_early"]),
+                w_pos_top1=float(cfg["w_pos_top1"]),
+                w_rank=float(cfg["w_rank"]),
+                rank_margin=float(cfg["rank_margin"]),
+                label_smoothing=float(cfg["label_smoothing"]),
+            )
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            opt.step()
+
+            decay = 0.95
+            with torch.no_grad():
+                msd = model.state_dict()
+                for key in ema_state:
+                    if ema_state[key].is_floating_point():
+                        ema_state[key].mul_(decay).add_(msd[key], alpha=1.0 - decay)
+                    else:
+                        ema_state[key].copy_(msd[key])
+            loss_sum += float(loss.detach().item())
+            n_steps += 1
+        sched.step()
+        if verbose and (ep == 1 or ep % 5 == 0 or ep == epochs):
+            print(f"  [OAD-Full ep {ep:02d}/{epochs:02d}] loss={loss_sum / max(1, n_steps):.4f}")
+
+    model.load_state_dict(ema_state)
+    model.eval()
+    return model
+
+
+def train_full_oad_checkpoint(
+    args: argparse.Namespace,
+    data: dict[str, dict[str, Any]],
+    gt: dict[str, Any],
+    device: torch.device,
+) -> Path:
+    """Esegue il full-train di una variante OAD su tutti i video di ``train/`` e salva ``.pt`` offline."""
+    if args.full_variant not in OAD_VARIANTS:
+        raise ValueError(f"Variante OAD non supportata: {args.full_variant}. Scelte: {list(OAD_VARIANTS)}")
+    stems_all = sorted(s for s in data if s in gt)
+    first_item = data[stems_all[0]]
+    dim_a = int(first_item["feat_vj"].shape[-1])
+    dim_b = int(first_item["feat_vm"].shape[-1])
+    cfg = OAD_VARIANTS[args.full_variant]
+
+    print(
+        f"\n[OAD Full-Train] variante={args.full_variant} | video={len(stems_all)} (solo train/, val/ intoccato) "
+        f"| dim_a={dim_a} dim_b={dim_b} | epochs={args.epochs} lr={args.lr} bs={args.batch_videos}"
+    )
+    model = train_oad_model(
+        tr_stems=stems_all,
+        data=data,
+        gt=gt,
+        dim_a=dim_a,
+        dim_b=dim_b,
+        seed=args.seed,
+        epochs=args.epochs,
+        batch_videos=args.batch_videos,
+        lr=args.lr,
+        device=device,
+        cfg=cfg,
+        verbose=True,
+    )
+    meta = {
+        "variant": args.full_variant,
+        "config": dict(cfg),
+        "train_videos": len(stems_all),
+        "zoom_weight": float(args.zoom_weight),
+        "zoom_gate": float(args.zoom_gate),
+        "epochs": int(args.epochs),
+        "lr": float(args.lr),
+        "batch_videos": int(args.batch_videos),
+        "seed": int(args.seed),
+        "dim_a": dim_a,
+        "dim_b": dim_b,
+    }
+    out_path = save_oad_checkpoint(args.save_full_ckpt, model, meta=meta)
+    n_params = sum(p.numel() for p in model.parameters())
+    size_bytes = out_path.stat().st_size
+    size_str = f"{size_bytes / 1024:.1f} KiB" if size_bytes < 1024 * 1024 else f"{size_bytes / (1024 ** 2):.2f} MiB"
+    print(f"[OAD Full-Train] Salvato {out_path} ({n_params:,} params, {size_str}).")
+    return out_path
+
+
 def _run_one_oad_variant(
     name: str,
     data: dict[str, dict[str, Any]],
@@ -245,86 +429,23 @@ def _run_one_oad_variant(
     fold_of: dict[str, int] = {s: int(data[s]["fold"]) for s in stems_all}
 
     for k in range(folds):
-        torch.manual_seed(seed + k)
-        rng = random.Random(seed + k)
         tr_stems = [s for s in stems_all if fold_of[s] != k]
         va_stems = [s for s in stems_all if fold_of[s] == k]
 
-        model = CausalLSTRHead(
+        model = train_oad_model(
+            tr_stems=tr_stems,
+            data=data,
+            gt=gt,
             dim_a=dim_a,
             dim_b=dim_b,
-            d_model=int(cfg["d_model"]),
-            n_heads=int(cfg["n_heads"]),
-            short_window=int(cfg["short_window"]),
-            dropout=float(cfg["dropout"]),
-            max_delta=float(cfg["max_delta"]),
-        ).to(device)
-        ema_state = copy.deepcopy(model.state_dict())
-        opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=float(cfg["wd"]))
-        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs), eta_min=1e-5)
-
-        for _ep in range(epochs):
-            model.train()
-            order = list(tr_stems)
-            rng.shuffle(order)
-            for i in range(0, len(order), batch_videos):
-                batch_stems = order[i : i + batch_videos]
-                opt.zero_grad(set_to_none=True)
-                seq_logits: list[torch.Tensor] = []
-                seq_meta: list[dict[str, Any]] = []
-                for s in batch_stems:
-                    item = data[s]
-                    fa = item["feat_vj"].to(device=device, dtype=torch.float32).unsqueeze(0)
-                    fb = item["feat_vm"].to(device=device, dtype=torch.float32).unsqueeze(0)
-                    za = torch.tensor(
-                        [_prob_to_logit(float(p)) for p in item["p_vj"].tolist()],
-                        device=device,
-                        dtype=torch.float32,
-                    ).unsqueeze(0)
-                    zb = torch.tensor(
-                        [_prob_to_logit(float(p)) for p in item["p_vm"].tolist()],
-                        device=device,
-                        dtype=torch.float32,
-                    ).unsqueeze(0)
-                    z_out = model(fa, fb, za, zb).squeeze(0)
-                    info = gt[s]
-                    is_pos = str(info.get("label", "false")).lower() == "true"
-                    seq_logits.append(z_out)
-                    seq_meta.append(
-                        {
-                            "t_starts": item["t_starts"],
-                            "t_ends": item["t_ends"],
-                            "is_pos": is_pos,
-                            "onset": float(info.get("timestamp", -1.0)) if is_pos else -1.0,
-                        }
-                    )
-                loss = compute_oad_mil_loss(
-                    seq_logits,
-                    seq_meta,
-                    w_bce=float(cfg["w_bce"]),
-                    w_fa=float(cfg["w_fa"]),
-                    w_early=float(cfg["w_early"]),
-                    w_pos_top1=float(cfg["w_pos_top1"]),
-                    w_rank=float(cfg["w_rank"]),
-                    rank_margin=float(cfg["rank_margin"]),
-                    label_smoothing=float(cfg["label_smoothing"]),
-                )
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-                opt.step()
-
-                decay = 0.95
-                with torch.no_grad():
-                    msd = model.state_dict()
-                    for key in ema_state:
-                        if ema_state[key].is_floating_point():
-                            ema_state[key].mul_(decay).add_(msd[key], alpha=1.0 - decay)
-                        else:
-                            ema_state[key].copy_(msd[key])
-            sched.step()
-
-        model.load_state_dict(ema_state)
-        model.eval()
+            seed=seed + k,
+            epochs=epochs,
+            batch_videos=batch_videos,
+            lr=lr,
+            device=device,
+            cfg=cfg,
+            verbose=False,
+        )
         with torch.inference_mode():
             for s in va_stems:
                 item = data[s]
@@ -365,16 +486,39 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--fp16", action="store_true")
     p.add_argument("--recompute", action="store_true")
     p.add_argument("--bootstrap", type=int, default=1000)
+    p.add_argument(
+        "--save-full-ckpt",
+        type=Path,
+        default=None,
+        help="Esegue il full-train su tutti i video cached di train/ e salva checkpoint offline .pt",
+    )
+    p.add_argument(
+        "--full-variant",
+        type=str,
+        default="LSTR-MIL-d48",
+        choices=list(OAD_VARIANTS),
+        help="Variante OAD da usare per --save-full-ckpt (default: LSTR-MIL-d48)",
+    )
+    p.add_argument(
+        "--also-run-cv",
+        action="store_true",
+        help="Con --save-full-ckpt riesegue comunque la 5-fold CV OOF",
+    )
     return p.parse_args()
 
 
 def main() -> None:
-    from eval_tta_zoom import _detailed_summary, _row_day_night
-
     args = parse_args()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     data = extract_or_load_oad_features(args, device)
     gt = ev.load_ground_truth(str(config.TRAIN_DIR / "labels"))
+
+    if args.save_full_ckpt is not None:
+        train_full_oad_checkpoint(args, data, gt, device)
+        if not args.also_run_cv:
+            return
+
+    from eval_tta_zoom import _detailed_summary, _row_day_night
 
     fold_of: dict[str, int] = {s: int(data[s]["fold"]) for s in data if s in gt}
     base_e19: Chunks = {
@@ -397,48 +541,7 @@ def main() -> None:
     for thr in (0.45, 0.50, 0.55):
         print(" ", _row_day_night(f"E19 @{thr:.2f}", evaluate_pooled(base_e19, gt, thr)))
 
-    variants: list[tuple[str, dict[str, Any]]] = [
-        (
-            "LSTR-BCE",
-            {
-                "d_model": 48, "n_heads": 2, "short_window": 3, "dropout": 0.4, "max_delta": 2.0,
-                "wd": 2e-2, "w_bce": 1.0, "w_fa": 0.0, "w_early": 0.0, "w_pos_top1": 0.0, "w_rank": 0.0,
-                "rank_margin": 1.0, "label_smoothing": 0.03,
-            },
-        ),
-        (
-            "LSTR-MIL-d48",
-            {
-                "d_model": 48, "n_heads": 2, "short_window": 3, "dropout": 0.4, "max_delta": 2.0,
-                "wd": 2e-2, "w_bce": 1.0, "w_fa": 0.5, "w_early": 0.5, "w_pos_top1": 0.5, "w_rank": 0.3,
-                "rank_margin": 1.0, "label_smoothing": 0.03,
-            },
-        ),
-        (
-            "LSTR-MIL-d32",
-            {
-                "d_model": 32, "n_heads": 2, "short_window": 3, "dropout": 0.5, "max_delta": 2.0,
-                "wd": 5e-2, "w_bce": 1.0, "w_fa": 0.5, "w_early": 0.5, "w_pos_top1": 0.5, "w_rank": 0.3,
-                "rank_margin": 1.0, "label_smoothing": 0.03,
-            },
-        ),
-        (
-            "LSTR-MIL-prec",
-            {
-                "d_model": 32, "n_heads": 2, "short_window": 3, "dropout": 0.5, "max_delta": 1.2,
-                "wd": 5e-2, "w_bce": 0.8, "w_fa": 1.0, "w_early": 1.0, "w_pos_top1": 0.4, "w_rank": 0.4,
-                "rank_margin": 1.0, "label_smoothing": 0.03,
-            },
-        ),
-        (
-            "LSTR-MIL-gentle",
-            {
-                "d_model": 32, "n_heads": 2, "short_window": 3, "dropout": 0.5, "max_delta": 0.8,
-                "wd": 8e-2, "w_bce": 0.6, "w_fa": 1.2, "w_early": 1.2, "w_pos_top1": 0.3, "w_rank": 0.3,
-                "rank_margin": 1.0, "label_smoothing": 0.03,
-            },
-        ),
-    ]
+    variants: list[tuple[str, dict[str, Any]]] = list(OAD_VARIANTS.items())
 
     report_variants: dict[str, Any] = {}
     best_cand: tuple[tuple[float, float], str, Chunks, float] | None = None

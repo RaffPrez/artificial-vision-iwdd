@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 import torch
 
-from src.model import logits_to_dump_prob
+from src.model import MODEL_REGISTRY, extract_features_and_logit, logits_to_dump_prob
 
 
 def _clip_to_tensor(
@@ -203,3 +203,65 @@ def predict_chunk_tta_zoom(
         probs = logits_to_dump_prob(model(batch)).detach().cpu().tolist()
 
     return float(probs[0]), float(probs[1]), float(probs[2]), float(peak)
+
+
+def _extract_features_and_logit_safe(
+    model: torch.nn.Module,
+    model_name: str | None,
+    x: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Estrae ``(feat, logit)`` usando il registry se noto oppure ``extract_features`` + ``head``."""
+    if model_name and model_name in MODEL_REGISTRY:
+        return extract_features_and_logit(model, model_name, x)
+    if hasattr(model, "extract_features") and hasattr(model, "head"):
+        feat = model.extract_features(x)
+        return feat, model.head(feat)
+    raise ValueError(f"Impossibile estrarre feature per modello '{model_name}'.")
+
+
+def predict_chunk_tta_zoom_with_feature(
+    model: torch.nn.Module,
+    frames_orig_rgb: Sequence[np.ndarray],
+    img_size: int,
+    mean_t: torch.Tensor,
+    std_t: torch.Tensor,
+    device: torch.device,
+    zoom_frac: float = 0.55,
+    min_motion: float = 5.0,
+    skip_zoom: bool = False,
+    model_name: str | None = None,
+) -> tuple[float, float, float, float, torch.Tensor]:
+    """Come ``predict_chunk_tta_zoom`` ma restituisce anche la feature ``full`` senza forward extra."""
+    full_clip = [
+        cv2.resize(fr, (img_size, img_size), interpolation=cv2.INTER_AREA)
+        for fr in frames_orig_rgb
+    ]
+    full_t = _clip_to_tensor(full_clip, mean_t, std_t, device)
+    flip_t = torch.flip(full_t, dims=[-1])
+
+    first_param = next(model.parameters(), None)
+    use_amp = device.type == "cuda"
+    if skip_zoom:
+        batch = torch.cat([full_t, flip_t], dim=0)
+        if first_param is not None and first_param.is_floating_point() and batch.dtype != first_param.dtype:
+            batch = batch.to(dtype=first_param.dtype)
+        with torch.inference_mode(), torch.amp.autocast(device_type=device.type, enabled=use_amp):
+            feats, logits = _extract_features_and_logit_safe(model, model_name, batch)
+            probs = logits_to_dump_prob(logits).detach().cpu().tolist()
+        feat_full = feats[0].detach().to(dtype=torch.float32)
+        return float(probs[0]), float(probs[1]), float(probs[0]), 0.0, feat_full
+
+    box, peak = compute_motion_crop_box(
+        frames_orig_rgb, zoom_frac=zoom_frac, min_motion=min_motion
+    )
+    zoom_clip = crop_and_resize_clip(frames_orig_rgb, box, img_size=img_size)
+    zoom_t = _clip_to_tensor(zoom_clip, mean_t, std_t, device)
+    batch = torch.cat([full_t, flip_t, zoom_t], dim=0)
+    if first_param is not None and first_param.is_floating_point() and batch.dtype != first_param.dtype:
+        batch = batch.to(dtype=first_param.dtype)
+
+    with torch.inference_mode(), torch.amp.autocast(device_type=device.type, enabled=use_amp):
+        feats, logits = _extract_features_and_logit_safe(model, model_name, batch)
+        probs = logits_to_dump_prob(logits).detach().cpu().tolist()
+    feat_full = feats[0].detach().to(dtype=torch.float32)
+    return float(probs[0]), float(probs[1]), float(probs[2]), float(peak), feat_full

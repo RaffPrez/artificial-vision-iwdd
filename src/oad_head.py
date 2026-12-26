@@ -11,6 +11,7 @@ con:
 from __future__ import annotations
 
 import math
+from pathlib import Path
 from typing import Any, Sequence
 
 import torch
@@ -288,3 +289,47 @@ def compute_oad_mil_loss(
         rank_loss = F.softplus(float(rank_margin) - (pp - npk)).mean()
         total = total + float(w_rank) * rank_loss
     return total
+
+
+def save_oad_checkpoint(
+    path: str | Path,
+    model: CausalLSTRHead,
+    meta: dict[str, Any] | None = None,
+) -> Path:
+    """Salva in modo atomico un checkpoint offline standalone di ``CausalLSTRHead``."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "arch": "CausalLSTRHead",
+        "model_kwargs": {
+            "dim_a": model.dim_a,
+            "dim_b": model.dim_b,
+            "d_model": model.d_model,
+            "n_heads": model.n_heads,
+            "short_window": model.short_window,
+            "dropout": model.dropout_p,
+            "max_delta": model.max_delta,
+        },
+        "state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+        "meta": dict(meta or {}),
+    }
+    tmp = p.with_suffix(p.suffix + ".tmp")
+    torch.save(payload, tmp)
+    tmp.replace(p)
+    return p
+
+
+def load_oad_checkpoint(
+    path: str | Path,
+    device: torch.device | str = "cpu",
+) -> tuple[CausalLSTRHead, dict[str, Any]]:
+    """Carica offline un checkpoint ``CausalLSTRHead`` in FP32 eval mode."""
+    p = Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"Checkpoint OAD non trovato: {p}")
+    ckpt = torch.load(p, map_location="cpu", weights_only=False)
+    head = CausalLSTRHead(**ckpt["model_kwargs"])
+    head.load_state_dict(ckpt["state_dict"], strict=True)
+    head.to(device=device, dtype=torch.float32)
+    head.eval()
+    return head, dict(ckpt.get("meta", {}))

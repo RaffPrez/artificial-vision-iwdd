@@ -19,13 +19,15 @@ import torch
 
 import config
 from src.detector_tracker import ActorDetectorTracker, TrackedObject
-from src.model import load_checkpoint, logits_to_dump_prob
+from src.model import MODEL_REGISTRY, extract_features_and_logit, load_checkpoint, logits_to_dump_prob
+from src.oad_head import CausalLSTRHead, load_oad_checkpoint
 from src.postprocess import ChunkDecision, OnlineDumpingPostprocessor
 from src.tta_zoom import (
     combine_tta_zoom_prob,
     compute_chunk_luma_chroma,
     is_low_light_or_ir_chunk,
     predict_chunk_tta_zoom,
+    predict_chunk_tta_zoom_with_feature,
 )
 
 
@@ -137,6 +139,37 @@ def _predict_chunk_prob(
     return float(prob)
 
 
+def _prob_to_logit(p: float, eps: float = 1e-6) -> float:
+    pc = min(max(float(p), eps), 1.0 - eps)
+    return float(math.log(pc / (1.0 - pc)))
+
+
+def _predict_chunk_prob_and_feature(
+    model: torch.nn.Module,
+    model_name: str | None,
+    frames_rgb: list[np.ndarray],
+    mean_t: torch.Tensor,
+    std_t: torch.Tensor,
+    device: torch.device,
+) -> tuple[float, torch.Tensor]:
+    """Esegue un forward causale singolo restituendo ``(prob, feat_full)``."""
+    x = _clip_to_tensor(frames_rgb, mean_t, std_t, device)
+    first_param = next(model.parameters(), None)
+    if first_param is not None and first_param.is_floating_point() and x.dtype != first_param.dtype:
+        x = x.to(dtype=first_param.dtype)
+    use_amp = device.type == "cuda"
+    with torch.inference_mode(), torch.amp.autocast(device_type=device.type, enabled=use_amp):
+        if model_name and model_name in MODEL_REGISTRY:
+            feat, logit = extract_features_and_logit(model, model_name, x)
+        elif hasattr(model, "extract_features") and hasattr(model, "head"):
+            feat = model.extract_features(x)
+            logit = model.head(feat)
+        else:
+            raise ValueError(f"Impossibile estrarre feature per modello '{model_name}'.")
+        prob = logits_to_dump_prob(logit)[0].item()
+    return float(prob), feat[0].detach().to(dtype=torch.float32)
+
+
 def _apply_temperature(prob: float, temp: float) -> float:
     """Applica temperature scaling su una probabilita' scalare in [0, 1]."""
     t = max(1e-3, float(temp))
@@ -180,6 +213,8 @@ def analyze_video_streaming(
     night_skip_tta: bool = False,
     tta_zoom_boost: bool = False,
     model_temps: Sequence[float] | None = None,
+    oad_head: CausalLSTRHead | None = None,
+    oad_blend: float = 1.0,
 ) -> tuple[int | None, list[ChunkDecision]]:
     """Elabora un video frame-by-frame in streaming (singolo modello o ensemble, RAM/VRAM costanti)."""
     postprocessor.reset()
@@ -197,18 +232,20 @@ def analyze_video_streaming(
     eff_stride_sec = float(stride_sec if stride_sec is not None else cfg.get("stride_sec", config.STRIDE_SEC))
     stride_steps = max(1, int(round(eff_stride_sec * target_fps)))
 
-    # Prepara lista di specifiche (modello, img_size, mean_t, std_t, peso_voto)
-    specs: list[tuple[torch.nn.Module, int, torch.Tensor, torch.Tensor, float]] = []
+    # Prepara lista di specifiche (modello, model_name, img_size, mean_t, std_t, peso_voto)
+    specs: list[tuple[torch.nn.Module, str | None, int, torch.Tensor, torch.Tensor, float]] = []
     if ensemble:
         total_w = sum(max(0.0, float(w)) for _, _, w in ensemble) or 1.0
         for m, m_meta, w in ensemble:
             m_cfg = (m_meta or {}).get("config", {})
+            m_name = (m_meta or {}).get("model_name")
             sz = int(m_cfg.get("img_size", (m_meta or {}).get("img_size", config.IMG_SIZE)))
             m_mean = (m_meta or {}).get("mean", m_cfg.get("mean", config.MEAN))
             m_std = (m_meta or {}).get("std", m_cfg.get("std", config.STD))
             specs.append(
                 (
                     m,
+                    str(m_name) if m_name is not None else None,
                     sz,
                     torch.tensor(m_mean, dtype=torch.float32).view(3, 1, 1, 1),
                     torch.tensor(m_std, dtype=torch.float32).view(3, 1, 1, 1),
@@ -216,18 +253,31 @@ def analyze_video_streaming(
                 )
             )
     elif model is not None:
+        m_name = primary_meta.get("model_name")
         sz = int(cfg.get("img_size", primary_meta.get("img_size", config.IMG_SIZE)))
         mean = primary_meta.get("mean", cfg.get("mean", config.MEAN))
         std = primary_meta.get("std", cfg.get("std", config.STD))
         specs.append(
             (
                 model,
+                str(m_name) if m_name is not None else None,
                 sz,
                 torch.tensor(mean, dtype=torch.float32).view(3, 1, 1, 1),
                 torch.tensor(std, dtype=torch.float32).view(3, 1, 1, 1),
                 1.0,
             )
         )
+
+    if oad_head is not None:
+        if len(specs) != 2:
+            raise ValueError(f"oad_head richiede esattamente 2 modelli in ensemble, trovati {len(specs)}.")
+        if not (0.0 <= float(oad_blend) <= 1.0):
+            raise ValueError(f"oad_blend deve essere in [0, 1], ricevuto {oad_blend}.")
+        oad_state: dict[str, Any] | None = oad_head.init_state()
+        oad_device = next(oad_head.parameters()).device
+    else:
+        oad_state = None
+        oad_device = device
 
     if model_temps is None:
         temps = [1.0] * len(specs)
@@ -240,11 +290,11 @@ def analyze_video_streaming(
             f"model_temps ({len(model_temps)}) deve avere lunghezza 1 o pari al numero di modelli ({len(specs)})."
         )
 
-    for m, _, _, _, _ in specs:
+    for m, _, _, _, _, _ in specs:
         if hasattr(m, "reset_stream"):
             m.reset_stream()
 
-    unique_sizes = sorted({sz for _, sz, _, _, _ in specs}) or [config.IMG_SIZE]
+    unique_sizes = sorted({sz for _, _, sz, _, _, _ in specs}) or [config.IMG_SIZE]
     frame_buffers: dict[int, deque[np.ndarray]] = {
         sz: deque(maxlen=clip_len) for sz in unique_sizes
     }
@@ -254,9 +304,11 @@ def analyze_video_streaming(
     decisions: list[ChunkDecision] = []
 
     def _score_buffers(pad_short: bool = False) -> float:
+        nonlocal oad_state
         pred_fn = chunk_predictor or _predict_chunk_prob
-        prob_sum = 0.0
-        for idx, (m, sz, m_mean_t, m_std_t, weight) in enumerate(specs):
+        prob_list: list[float] = []
+        feat_list: list[torch.Tensor] = []
+        for idx, (m, m_name, sz, m_mean_t, m_std_t, _weight) in enumerate(specs):
             if use_tta_zoom and chunk_predictor is None and (not tta_zoom_only_first or idx == 0):
                 orig_frames = list(orig_buffer)
                 if pad_short:
@@ -274,16 +326,30 @@ def analyze_video_streaming(
                         chroma_gate=chroma_gate,
                     )
                 if not (is_dark_ir and night_skip_tta):
-                    pf, pfl, pz, peak = predict_chunk_tta_zoom(
-                        m,
-                        orig_frames,
-                        img_size=sz,
-                        mean_t=m_mean_t,
-                        std_t=m_std_t,
-                        device=device,
-                        zoom_frac=zoom_frac,
-                        skip_zoom=is_dark_ir,
-                    )
+                    if oad_head is not None:
+                        pf, pfl, pz, peak, feat_full = predict_chunk_tta_zoom_with_feature(
+                            m,
+                            orig_frames,
+                            img_size=sz,
+                            mean_t=m_mean_t,
+                            std_t=m_std_t,
+                            device=device,
+                            zoom_frac=zoom_frac,
+                            skip_zoom=is_dark_ir,
+                            model_name=m_name,
+                        )
+                        feat_list.append(feat_full)
+                    else:
+                        pf, pfl, pz, peak = predict_chunk_tta_zoom(
+                            m,
+                            orig_frames,
+                            img_size=sz,
+                            mean_t=m_mean_t,
+                            std_t=m_std_t,
+                            device=device,
+                            zoom_frac=zoom_frac,
+                            skip_zoom=is_dark_ir,
+                        )
                     prob = combine_tta_zoom_prob(
                         pf,
                         pfl,
@@ -298,14 +364,35 @@ def analyze_video_streaming(
                         night_skip_tta=night_skip_tta,
                         zoom_boost=tta_zoom_boost,
                     )
-                    prob_sum += weight * _apply_temperature(prob, temps[idx])
+                    prob_list.append(_apply_temperature(prob, temps[idx]))
                     continue
             frames = list(frame_buffers[sz])
             if pad_short:
                 while len(frames) < clip_len:
                     frames.append(frames[-1])
-            prob_sum += weight * _apply_temperature(pred_fn(m, frames, m_mean_t, m_std_t, device), temps[idx])
-        return float(prob_sum)
+            if oad_head is not None and chunk_predictor is None:
+                prob_raw, feat_full = _predict_chunk_prob_and_feature(
+                    m, m_name, frames, m_mean_t, m_std_t, device
+                )
+                feat_list.append(feat_full)
+                prob_list.append(_apply_temperature(prob_raw, temps[idx]))
+            else:
+                prob_list.append(
+                    _apply_temperature(pred_fn(m, frames, m_mean_t, m_std_t, device), temps[idx])
+                )
+
+        p_base = float(sum(w * p for (_, _, _, _, _, w), p in zip(specs, prob_list)))
+        if oad_head is not None:
+            fa = feat_list[0].to(device=oad_device, dtype=torch.float32).reshape(1, -1)
+            fb = feat_list[1].to(device=oad_device, dtype=torch.float32).reshape(1, -1)
+            za = torch.tensor([_prob_to_logit(prob_list[0])], device=oad_device, dtype=torch.float32)
+            zb = torch.tensor([_prob_to_logit(prob_list[1])], device=oad_device, dtype=torch.float32)
+            with torch.inference_mode():
+                z_oad, oad_state = oad_head.step(fa, fb, za, zb, oad_state)
+            p_oad = float(torch.sigmoid(z_oad)[0].item())
+            alpha = float(oad_blend)
+            return float(alpha * p_oad + (1.0 - alpha) * p_base)
+        return p_base
 
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
@@ -512,6 +599,18 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Temperature scaling per modello in --weights (es. 0.91 0.97; default 1.0)",
     )
+    parser.add_argument(
+        "--oad-head",
+        type=str,
+        default=None,
+        help="Checkpoint offline CausalLSTRHead (.pt) per OAD causale su coppia E19",
+    )
+    parser.add_argument(
+        "--oad-blend",
+        type=float,
+        default=1.0,
+        help="Peso blend OAD [0..1] (1.0=OAD puro, 0.5=50/50 E19+OAD)",
+    )
     parser.add_argument("--verbose", action="store_true", help="Stampa punteggi chunk per chunk")
     return parser.parse_args()
 
@@ -549,6 +648,14 @@ def main() -> None:
 
     model, meta = loaded_ensemble[0][0], loaded_ensemble[0][1]
     ensemble_arg = loaded_ensemble if len(loaded_ensemble) > 1 else None
+
+    oad_head: CausalLSTRHead | None = None
+    if args.oad_head is not None:
+        if len(loaded_ensemble) != 2:
+            raise ValueError(
+                f"--oad-head richiede esattamente 2 modelli in ensemble, trovati {len(loaded_ensemble)}."
+            )
+        oad_head, _ = load_oad_checkpoint(args.oad_head, device=device)
 
     detector = None
     if args.use_yolo:
@@ -593,6 +700,8 @@ def main() -> None:
             night_skip_tta=args.night_skip_tta,
             tta_zoom_boost=args.tta_zoom_boost,
             model_temps=args.temps,
+            oad_head=oad_head,
+            oad_blend=args.oad_blend,
         )
         out_txt = results_dir / f"{video_path.stem}.txt"
         with out_txt.open("w", encoding="utf-8") as f:
