@@ -19,8 +19,16 @@ import torch
 import config
 from src.detector_tracker import AbandonedObjectDetector, ActorDetectorTracker, TrackedObject, draw_hud
 from src.model import load_checkpoint
+from src.oad_head import CausalLSTRHead, load_oad_checkpoint
 from src.postprocess import ChunkDecision, OnlineDumpingPostprocessor
-from test import _clip_to_tensor, _predict_chunk_prob, analyze_video_streaming
+from test import (
+    _clip_to_tensor,
+    _predict_chunk_prob,
+    analyze_video_streaming,
+    resolve_action_weights_list,
+    resolve_default_inference_config,
+    resolve_default_oad_and_threshold,
+)
 
 
 class VideoGradCAM:
@@ -179,10 +187,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--video", type=Path, required=True, help="Percorso al file .mp4 da analizzare")
     parser.add_argument(
         "--weights",
-        type=Path,
+        type=str,
         nargs="+",
-        default=[config.WEIGHTS_DIR / "r2plus1d_v1.pt"],
-        help="Uno o piu' checkpoint action (.pt). Con piu' file attiva l'ensemble",
+        default=None,
+        help="Uno o piu' checkpoint action (.pt); omesso auto-rileva il campione E30/E19",
     )
     parser.add_argument(
         "--ensemble-weights",
@@ -193,13 +201,26 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--yolo-weights", type=str, default=None, help="Pesi YOLO/YOLO-World")
     parser.add_argument("--yolo-world", action="store_true", help="Usa YOLO-World con classi rifiuti + attori")
+    parser.add_argument("--no-yolo", action="store_true", help="Disabilita YOLO + ByteTrack (HUD pulito piu' veloce)")
     parser.add_argument("--tracker", type=str, default="bytetrack.yaml", choices=["bytetrack.yaml", "botsort.yaml"])
     parser.add_argument("--yolo-conf", type=float, default=None, help="Soglia confidenza YOLO (default 0.12 world / 0.25 coco)")
-    parser.add_argument("--threshold", type=float, default=config.THRESHOLD)
+    parser.add_argument(
+        "--threshold",
+        type=float,
+        default=None,
+        help="Soglia di decisione (default 0.65 con E30 auto-rilevato, altrimenti 0.50)",
+    )
     parser.add_argument("--persistence", type=int, default=config.PERSISTENCE_K)
     parser.add_argument("--gate", action="store_true", help="Applica gating YOLO sullo score dell'action model")
     parser.add_argument("--no-waste-blob", action="store_true", help="Disabilita box nuovi oggetti sullo sfondo (CCL)")
     parser.add_argument("--gradcam", action="store_true", help="Mostra heatmap Grad-CAM 3D (dove guarda la rete)")
+    parser.add_argument("--tta-zoom-weight", type=float, default=None, help="Peso Motion-Zoom 2x + Flip-TTA")
+    parser.add_argument("--tta-zoom-only-first", action="store_true", help="Applica TTA+Zoom solo al 1° modello")
+    parser.add_argument("--oad-head", type=str, default=None, help="Checkpoint offline CausalLSTRHead (.pt)")
+    parser.add_argument("--oad-blend", type=float, default=1.0, help="Peso blend OAD [0..1] (1.0=OAD puro, 0.5=50/50)")
+    parser.add_argument("--no-oad", action="store_true", help="Disabilita auto-attivazione testa OAD E30")
+    parser.add_argument("--fp16", action="store_true", help="Usa FP16 su CUDA")
+    parser.add_argument("--no-fp16", action="store_true", help="Forza FP32")
     parser.add_argument("--out-dir", type=Path, default=Path("results_debug"))
     parser.add_argument("--show", action="store_true", help="Mostra finestra video live durante l'analisi")
     return parser.parse_args()
@@ -215,39 +236,64 @@ def main() -> None:
 
     model, meta = None, None
     ensemble_arg = None
-    existing_weights = [p for p in args.weights if p.is_file()]
-    if existing_weights:
+    oad_head: CausalLSTRHead | None = None
+    tta_zoom_weight = 0.0
+    tta_zoom_only_first = False
+    oad_blend = float(args.oad_blend)
+    eff_threshold = float(config.THRESHOLD) if args.threshold is None else float(args.threshold)
+
+    try:
+        weights_paths = resolve_action_weights_list(args.weights)
+    except FileNotFoundError:
+        weights_paths = []
+
+    if weights_paths:
+        tta_zoom_weight, tta_zoom_only_first, use_fp16 = resolve_default_inference_config(args, weights_paths)
+        use_fp16 = use_fp16 and (device.type == "cuda")
+        oad_head_path, oad_blend, eff_threshold = resolve_default_oad_and_threshold(args, weights_paths)
+
         if args.ensemble_weights is not None:
-            if len(args.ensemble_weights) != len(existing_weights):
+            if len(args.ensemble_weights) != len(weights_paths):
                 raise ValueError("--ensemble-weights deve avere la stessa lunghezza di --weights.")
             ens_w = [float(w) for w in args.ensemble_weights]
         else:
-            ens_w = [1.0] * len(existing_weights)
+            ens_w = [1.0] * len(weights_paths)
+
         loaded = []
-        for wp, ew in zip(existing_weights, ens_w):
-            m, m_meta = load_checkpoint(wp, device=device)
+        for wp, ew in zip(weights_paths, ens_w):
+            m, m_meta = load_checkpoint(wp, device=device, half=use_fp16)
             loaded.append((m, m_meta, ew))
-            print(f"Caricato action model: {wp} ({m_meta.get('model_name')}, peso={ew}) su {device}")
+            print(f"Caricato action model: {wp} ({m_meta.get('model_name')}, peso={ew}, fp16={use_fp16}) su {device}")
         model, meta = loaded[0][0], loaded[0][1]
         if len(loaded) > 1:
             ensemble_arg = loaded
+        if oad_head_path is not None:
+            if len(loaded) != 2:
+                raise ValueError(f"--oad-head richiede 2 modelli, trovati {len(loaded)}.")
+            oad_head, oad_meta = load_oad_checkpoint(oad_head_path, device=device)
+            print(
+                f"Caricata testa OAD causale: {oad_head_path} "
+                f"(variant={oad_meta.get('variant', '?')}, blend={oad_blend}, thr={eff_threshold})"
+            )
     else:
         print(
-            f"[AVVISO] Checkpoint '{args.weights}' non ancora presente. "
-            "Avvio in modalita' anteprima SOLO YOLO + Tracking (appena finisce Colab copia il .pt in weights/)."
+            "[AVVISO] Nessun checkpoint action trovato in weights/. "
+            "Avvio in modalita' anteprima SOLO YOLO + Tracking."
         )
 
-    yolo_conf = args.yolo_conf if args.yolo_conf is not None else (0.12 if args.yolo_world else 0.25)
-    detector = ActorDetectorTracker(
-        weights=args.yolo_weights,
-        tracker=args.tracker,
-        conf=yolo_conf,
-        device="0" if device.type == "cuda" else "cpu",
-        yolo_world=args.yolo_world,
-    )
-    print(f"Detector caricato: {detector.weights_path} (conf={yolo_conf})")
+    detector = None
+    if not args.no_yolo:
+        yolo_conf = args.yolo_conf if args.yolo_conf is not None else (0.12 if args.yolo_world else 0.25)
+        detector = ActorDetectorTracker(
+            weights=args.yolo_weights,
+            tracker=args.tracker,
+            conf=yolo_conf,
+            device="0" if device.type == "cuda" else "cpu",
+            yolo_world=args.yolo_world,
+        )
+        print(f"Detector caricato: {detector.weights_path} (conf={yolo_conf})")
     postprocessor = OnlineDumpingPostprocessor(
-        threshold=args.threshold,
+        threshold=eff_threshold,
         persistence_k=args.persistence,
         smooth_prev=config.SMOOTH_PREV,
         onset_rule=config.ONSET_RULE,
@@ -285,7 +331,7 @@ def main() -> None:
             else None
         )
         base_frame = (
-            overlay_gradcam(frame_bgr, gradcam.last_cam, last_prob, args.threshold)
+            overlay_gradcam(frame_bgr, gradcam.last_cam, last_prob, eff_threshold)
             if gradcam is not None
             else frame_bgr
         )
@@ -295,7 +341,7 @@ def main() -> None:
             timestamp_sec=t_sec,
             tracks=all_tracks,
             last_prob=last_prob,
-            threshold=args.threshold,
+            threshold=eff_threshold,
             chunk_range=chunk_range,
             onset=pp.onset,
         )
@@ -305,7 +351,7 @@ def main() -> None:
             if cv2.waitKey(1) & 0xFF == ord("q"):
                 raise KeyboardInterrupt
 
-    print(f"\nAnalisi di: {args.video}")
+    print(f"\nAnalisi di: {args.video} (thr={eff_threshold}, tta_zoom={tta_zoom_weight}, oad={oad_head is not None})")
     try:
         onset, decisions = analyze_video_streaming(
             video_path=args.video,
@@ -314,11 +360,15 @@ def main() -> None:
             device=device,
             postprocessor=postprocessor,
             detector=detector,
-            yolo_every_frame=True,
+            yolo_every_frame=(detector is not None),
             verbose=True,
             frame_callback=_on_frame,
             chunk_predictor=gradcam,
             ensemble=ensemble_arg,
+            tta_zoom_weight=tta_zoom_weight,
+            tta_zoom_only_first=tta_zoom_only_first,
+            oad_head=oad_head,
+            oad_blend=oad_blend,
         )
     except KeyboardInterrupt:
         onset = postprocessor.onset
