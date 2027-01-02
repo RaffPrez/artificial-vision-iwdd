@@ -1,0 +1,17 @@
+﻿Caricato action model: C:\Users\User\Desktop\ARTIFICIAL\weights\vjepa2_vitl_ssv2_v4_full.pt (vjepa2_vitl_ssv2, peso=1.0, fp16=False) su cpu
+Caricato action model: C:\Users\User\Desktop\ARTIFICIAL\weights\videomae_base_ssv2_v4_llrd_full.pt (videomae_base_ssv2, peso=1.0, fp16=False) su cpu
+Caricata testa OAD causale: C:\Users\User\Desktop\ARTIFICIAL\weights\lstr_mil_d48_e19.pt (variant=LSTR-MIL-d48, blend=1.0, thr=0.65)
+Creating new Ultralytics Settings v0.0.8 file  
+View Ultralytics Settings with 'yolo settings' or at 'C:\Users\User\.gemini\antigravity\brain\05b014fb-c69c-4b7e-ac51-eae8352780e5\scratch\yolo_cfg\Ultralytics\settings.json'
+Update Settings with 'yolo settings key=value', i.e. 'yolo settings runs_dir=path/to/dir'. For help see https://docs.ultralytics.com/usage/settings
+Detector caricato: C:\Users\User\Desktop\ARTIFICIAL\weights\yoloworld_iwdd.pt (conf=0.18)
+
+Analisi di: dataset\val\videos\vid0044.mp4 (thr=0.65, tta_zoom=0.25, oad=True)
+  [vid0044] chunk#00 [ 0.00s ->  3.20s] raw=0.516 smooth=0.516 attori=SI
+  [vid0044] chunk#01 [ 3.20s ->  6.40s] raw=0.475 smooth=0.475 attori=SI
+  [vid0044] chunk#02 [ 4.80s ->  7.84s] raw=0.113 smooth=0.113 attori=SI [tail]
+
+Video annotato salvato in : report\assets\videos\raw\vid0044_annotated.mp4
+Output ufficiale .txt    : report\assets\videos\raw\vid0044.txt -> None
+Detection (somma frame)  : car: 197, WASTE: 156, person: 34, motorcycle: 15
+Ground truth reale       : label=true timestamp=3 (static dumping, day)

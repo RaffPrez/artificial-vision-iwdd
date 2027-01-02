@@ -91,12 +91,12 @@ def combine_tta_zoom_prob(
     return (1.0 - w) * p_tta + w * float(p_zoom)
 
 
-def compute_motion_crop_box(
+def compute_motion_crop_and_map(
     frames_rgb: Sequence[np.ndarray],
     zoom_frac: float = 0.55,
     min_motion: float = 5.0,
-) -> tuple[tuple[int, int, int, int], float]:
-    """Calcola la box (x1, y1, x2, y2) centrata sul baricentro del movimento nel chunk."""
+) -> tuple[tuple[int, int, int, int], float, np.ndarray]:
+    """Calcola la box ``(x1, y1, x2, y2)``, il picco di movimento e la mappa energia normalizzata ``[0, 1]``."""
     if not frames_rgb:
         raise ValueError("frames_rgb non puo' essere vuoto.")
 
@@ -111,11 +111,10 @@ def compute_motion_crop_box(
         y1 = max(0, min(h - ch, y1))
         return (x1, y1, x1 + cw, y1 + ch)
 
-    if len(frames_rgb) < 2:
-        return _clamped_box(w / 2.0, h / 2.0), 0.0
-
     sw = min(w, 160)
     sh = max(16, int(round(h * sw / max(1, w))))
+    if len(frames_rgb) < 2:
+        return _clamped_box(w / 2.0, h / 2.0), 0.0, np.zeros((sh, sw), dtype=np.float32)
 
     def _to_small_gray(rgb: np.ndarray) -> np.ndarray:
         small = cv2.resize(rgb, (sw, sh), interpolation=cv2.INTER_AREA)
@@ -131,21 +130,34 @@ def compute_motion_crop_box(
     energy = cv2.GaussianBlur(energy, (0, 0), sigmaX=2.5)
 
     peak = float(energy.max())
+    norm_map = (energy / peak).astype(np.float32) if peak > 1e-6 else np.zeros_like(energy)
     if peak < float(min_motion):
-        return _clamped_box(w / 2.0, h / 2.0), peak
+        return _clamped_box(w / 2.0, h / 2.0), peak, norm_map
 
     mask = energy >= 0.5 * peak
     weights = np.where(mask, energy, 0.0)
     total_w = float(weights.sum())
     if total_w <= 1e-6:
-        return _clamped_box(w / 2.0, h / 2.0), peak
+        return _clamped_box(w / 2.0, h / 2.0), peak, norm_map
 
     ys, xs = np.mgrid[0:sh, 0:sw]
     cx_small = float((xs * weights).sum() / total_w)
     cy_small = float((ys * weights).sum() / total_w)
     cx = (cx_small + 0.5) * (w / float(sw)) - 0.5
     cy = (cy_small + 0.5) * (h / float(sh)) - 0.5
-    return _clamped_box(cx, cy), peak
+    return _clamped_box(cx, cy), peak, norm_map
+
+
+def compute_motion_crop_box(
+    frames_rgb: Sequence[np.ndarray],
+    zoom_frac: float = 0.55,
+    min_motion: float = 5.0,
+) -> tuple[tuple[int, int, int, int], float]:
+    """Calcola la box (x1, y1, x2, y2) centrata sul baricentro del movimento nel chunk."""
+    box, peak, _ = compute_motion_crop_and_map(
+        frames_rgb, zoom_frac=zoom_frac, min_motion=min_motion
+    )
+    return box, peak
 
 
 def crop_and_resize_clip(

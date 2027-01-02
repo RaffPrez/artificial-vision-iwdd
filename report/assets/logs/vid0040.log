@@ -1,0 +1,16 @@
+﻿Caricato action model: C:\Users\User\Desktop\ARTIFICIAL\weights\vjepa2_vitl_ssv2_v4_full.pt (vjepa2_vitl_ssv2, peso=1.0, fp16=False) su cpu
+Caricato action model: C:\Users\User\Desktop\ARTIFICIAL\weights\videomae_base_ssv2_v4_llrd_full.pt (videomae_base_ssv2, peso=1.0, fp16=False) su cpu
+Caricata testa OAD causale: C:\Users\User\Desktop\ARTIFICIAL\weights\lstr_mil_d48_e19.pt (variant=LSTR-MIL-d48, blend=1.0, thr=0.65)
+Detector caricato: C:\Users\User\Desktop\ARTIFICIAL\weights\yoloworld_iwdd.pt (conf=0.18)
+
+Analisi di: dataset\val\videos\vid0040.mp4 (thr=0.65, tta_zoom=0.25, oad=True)
+  [vid0040] chunk#00 [ 0.00s ->  3.20s] raw=0.020 smooth=0.020 attori=SI
+  [vid0040] chunk#01 [ 3.20s ->  6.40s] raw=0.023 smooth=0.023 attori=SI
+  [vid0040] chunk#02 [ 6.40s ->  9.60s] raw=0.025 smooth=0.025 attori=SI
+  [vid0040] chunk#03 [ 9.60s -> 12.80s] raw=0.027 smooth=0.027 attori=SI
+  [vid0040] chunk#04 [11.40s -> 14.40s] raw=0.063 smooth=0.063 attori=SI [tail]
+
+Video annotato salvato in : report\assets\videos\raw\vid0040_annotated.mp4
+Output ufficiale .txt    : report\assets\videos\raw\vid0040.txt -> None
+Detection (somma frame)  : car: 563, truck: 361, person: 304
+Ground truth reale       : label=false timestamp=-1 (normal, night)

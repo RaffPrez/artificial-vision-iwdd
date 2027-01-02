@@ -8,7 +8,7 @@ Produce nella cartella di output:
 from __future__ import annotations
 
 import argparse
-from collections import Counter
+from collections import Counter, deque
 import json
 from pathlib import Path
 
@@ -21,6 +21,7 @@ from src.detector_tracker import AbandonedObjectDetector, ActorDetectorTracker, 
 from src.model import load_checkpoint
 from src.oad_head import CausalLSTRHead, load_oad_checkpoint
 from src.postprocess import ChunkDecision, OnlineDumpingPostprocessor
+from src.tta_zoom import compute_motion_crop_and_map
 from test import (
     _clip_to_tensor,
     _predict_chunk_prob,
@@ -122,6 +123,121 @@ def overlay_gradcam(
     return out
 
 
+def _box_iou(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:
+    ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+    ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+    inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+    if inter <= 0:
+        return 0.0
+    area_a = max(1, (a[2] - a[0]) * (a[3] - a[1]))
+    area_b = max(1, (b[2] - b[0]) * (b[3] - b[1]))
+    return inter / float(area_a + area_b - inter)
+
+
+def _filter_visual_tracks(
+    tracks: list[TrackedObject],
+    frame_shape: tuple[int, int],
+    zoom_box: tuple[int, int, int, int] | None,
+    max_actors: int = 5,
+    max_waste: int = 4,
+) -> list[TrackedObject]:
+    """Rimuove box duplicati/minuscoli e limita gli attori per un video pulito e leggibile."""
+    h, w = frame_shape
+    min_area = max(140.0, 0.0006 * w * h)
+
+    def _dedup(objs: list[TrackedObject], iou_thr: float) -> list[TrackedObject]:
+        kept: list[TrackedObject] = []
+        for o in sorted(objs, key=lambda x: float(x.conf), reverse=True):
+            area = max(0, o.xyxy[2] - o.xyxy[0]) * max(0, o.xyxy[3] - o.xyxy[1])
+            if area < min_area:
+                continue
+            if any(_box_iou(o.xyxy, k.xyxy) >= iou_thr for k in kept):
+                continue
+            kept.append(o)
+        return kept
+
+    wastes = _dedup([o for o in tracks if o.is_waste], iou_thr=0.40)[:max_waste]
+    actors = _dedup([o for o in tracks if not o.is_waste], iou_thr=0.50)
+
+    def _actor_priority(o: TrackedObject) -> tuple[int, int, float]:
+        in_zoom = 1 if (zoom_box is not None and _box_iou(o.xyxy, zoom_box) > 0.02) else 0
+        is_person = 1 if "person" in o.label.lower() else 0
+        return (in_zoom, is_person, float(o.conf))
+
+    actors = sorted(actors, key=_actor_priority, reverse=True)[:max_actors]
+    return actors + wastes
+
+
+def overlay_model_vision(
+    frame_bgr: np.ndarray,
+    zoom_box: tuple[int, int, int, int] | None,
+    motion_peak: float,
+    energy_map: np.ndarray | None,
+    zoom_gate: float,
+    prob: float | None,
+    threshold: float,
+) -> np.ndarray:
+    """Disegna in modo pulito l'area di visione di E30: angoli Motion-Zoom 2x + heatmap discreta."""
+    if zoom_box is None:
+        return frame_bgr
+
+    out = frame_bgr.copy()
+    h, w = out.shape[:2]
+    banner_h = max(48, min(62, int(round(h * 0.065))))
+    x1, y1, x2, y2 = zoom_box
+    zoom_active = motion_peak >= zoom_gate
+    is_alarm = prob is not None and prob >= threshold
+
+    # Leggero oscuramento fuori dalla ROI solo quando Motion-Zoom e' attivo
+    if zoom_active:
+        dim = (out.astype(np.float32) * 0.84).astype(np.uint8)
+        dim[y1:y2, x1:x2] = out[y1:y2, x1:x2]
+        out = dim
+
+    # Heatmap discreta solo dove c'e' movimento significativo dentro la ROI
+    if zoom_active and energy_map is not None:
+        emap_up = cv2.resize(energy_map, (w, h), interpolation=cv2.INTER_CUBIC)
+        emap_up = np.clip(emap_up, 0.0, 1.0)
+        heat = cv2.applyColorMap(np.uint8(255 * emap_up), cv2.COLORMAP_INFERNO)
+        strength = 0.34 if is_alarm else 0.22
+        alpha = (np.maximum(0.0, emap_up - 0.35) / 0.65)[..., None] ** 1.4 * strength
+        roi_mask = np.zeros((h, w, 1), dtype=np.float32)
+        roi_mask[y1:y2, x1:x2, 0] = 1.0
+        alpha = alpha * roi_mask
+        out = np.uint8(np.clip(out.astype(np.float32) * (1.0 - alpha) + heat.astype(np.float32) * alpha, 0, 255))
+
+    # Cornice ad angoli pulita (non copre mai la scena ne' il banner)
+    color = (50, 70, 245) if (zoom_active and is_alarm) else ((240, 200, 60) if zoom_active else (140, 145, 155))
+    cl = max(16, min(36, int(round(min(x2 - x1, y2 - y1) * 0.10))))
+    t = 3 if (zoom_active and is_alarm) else (2 if zoom_active else 1)
+    y1_vis = max(banner_h + 2, y1)
+    cv2.line(out, (x1, y1_vis), (x1 + cl, y1_vis), color, t, cv2.LINE_AA)
+    cv2.line(out, (x1, y1_vis), (x1, y1_vis + cl), color, t, cv2.LINE_AA)
+    cv2.line(out, (x2, y1_vis), (x2 - cl, y1_vis), color, t, cv2.LINE_AA)
+    cv2.line(out, (x2, y1_vis), (x2, y1_vis + cl), color, t, cv2.LINE_AA)
+    cv2.line(out, (x1, y2), (x1 + cl, y2), color, t, cv2.LINE_AA)
+    cv2.line(out, (x1, y2), (x1, y2 - cl), color, t, cv2.LINE_AA)
+    cv2.line(out, (x2, y2), (x2 - cl, y2), color, t, cv2.LINE_AA)
+    cv2.line(out, (x2, y2), (x2, y2 - cl), color, t, cv2.LINE_AA)
+
+    # Piccolo badge discreto in basso a sinistra nella ROI (mai sopra il banner)
+    tag = "ROI V-JEPA2 (2x) | ALARM" if (zoom_active and is_alarm) else ("ROI V-JEPA2 (2x)" if zoom_active else "V-JEPA2 FULL")
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    fs = max(0.38, min(0.48, w / 2800.0))
+    (tw, th), bl = cv2.getTextSize(tag, font, fs, 1)
+    bx1 = max(6, x1 + 8)
+    by2 = min(h - 6, y2 - 8)
+    by1 = max(banner_h + 6, by2 - th - bl - 8)
+    bx2 = min(w - 6, bx1 + tw + 14)
+    if by2 > by1 and bx2 > bx1:
+        sub = out[by1:by2, bx1:bx2]
+        bg = np.full_like(sub, (18, 22, 28), dtype=np.uint8)
+        cv2.addWeighted(bg, 0.70, sub, 0.30, 0, sub)
+        cv2.rectangle(out, (bx1, by1), (bx1 + 3, by2), color, -1)
+        cv2.putText(out, tag, (bx1 + 8, by2 - bl - 3), font, fs, (240, 244, 248), 1, cv2.LINE_AA)
+    return out
+
+
 class _CompatVideoWriter:
     """Scrive MP4 compatibile ovunque (H.264 via imageio-ffmpeg, fallback mp4v)."""
 
@@ -214,6 +330,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--gate", action="store_true", help="Applica gating YOLO sullo score dell'action model")
     parser.add_argument("--no-waste-blob", action="store_true", help="Disabilita box nuovi oggetti sullo sfondo (CCL)")
     parser.add_argument("--gradcam", action="store_true", help="Mostra heatmap Grad-CAM 3D (dove guarda la rete)")
+    parser.add_argument(
+        "--no-vision-overlay",
+        action="store_true",
+        help="Disabilita la visualizzazione dell'area Motion-Zoom 2x e mappa movimento di E30",
+    )
     parser.add_argument("--tta-zoom-weight", type=float, default=None, help="Peso Motion-Zoom 2x + Flip-TTA")
     parser.add_argument("--tta-zoom-only-first", action="store_true", help="Applica TTA+Zoom solo al 1° modello")
     parser.add_argument("--oad-head", type=str, default=None, help="Checkpoint offline CausalLSTRHead (.pt)")
@@ -313,6 +434,13 @@ def main() -> None:
     gradcam = VideoGradCAM(model, str((meta or {}).get("model_name", ""))) if (args.gradcam and model is not None) else None
     label_counts: Counter[str] = Counter()
 
+    show_vision = (not args.no_vision_overlay) and (tta_zoom_weight > 0.0)
+    vision_buf: deque[np.ndarray] = deque(maxlen=config.CLIP_LEN)
+    vision_next_t = 0.0
+    vision_box: tuple[int, int, int, int] | None = None
+    vision_peak = 0.0
+    vision_map: np.ndarray | None = None
+
     def _on_frame(
         frame_bgr,
         t_sec: float,
@@ -320,6 +448,7 @@ def main() -> None:
         last_decision: ChunkDecision | None,
         pp: OnlineDumpingPostprocessor,
     ) -> None:
+        nonlocal vision_next_t, vision_box, vision_peak, vision_map
         all_tracks = list(tracks)
         if waste_detector is not None:
             all_tracks.extend(waste_detector.update(frame_bgr, tracks, timestamp_sec=t_sec))
@@ -330,16 +459,36 @@ def main() -> None:
             if last_decision is not None
             else None
         )
-        base_frame = (
-            overlay_gradcam(frame_bgr, gradcam.last_cam, last_prob, eff_threshold)
-            if gradcam is not None
-            else frame_bgr
+        base_frame = frame_bgr
+        if show_vision:
+            if t_sec + 1e-6 >= vision_next_t:
+                vision_buf.append(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB))
+                vision_next_t += 1.0 / config.TARGET_FPS
+                if len(vision_buf) >= 2:
+                    vision_box, vision_peak, vision_map = compute_motion_crop_and_map(
+                        list(vision_buf), zoom_frac=0.55, min_motion=5.0
+                    )
+            base_frame = overlay_model_vision(
+                base_frame,
+                zoom_box=vision_box,
+                motion_peak=vision_peak,
+                energy_map=vision_map,
+                zoom_gate=8.0,
+                prob=last_prob,
+                threshold=eff_threshold,
+            )
+        if gradcam is not None:
+            base_frame = overlay_gradcam(base_frame, gradcam.last_cam, last_prob, eff_threshold)
+        clean_tracks = _filter_visual_tracks(
+            all_tracks,
+            frame_shape=(frame_bgr.shape[0], frame_bgr.shape[1]),
+            zoom_box=vision_box if (show_vision and vision_peak >= 8.0) else None,
         )
         chunk_range = (last_decision.t_start, last_decision.t_end) if last_decision is not None else None
         annotated = draw_hud(
             frame_bgr=base_frame,
             timestamp_sec=t_sec,
-            tracks=all_tracks,
+            tracks=clean_tracks,
             last_prob=last_prob,
             threshold=eff_threshold,
             chunk_range=chunk_range,

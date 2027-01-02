@@ -437,33 +437,137 @@ class AbandonedObjectDetector:
         return waste_objs
 
 
-def draw_tracks(frame_bgr: np.ndarray, tracks: Sequence[TrackedObject]) -> np.ndarray:
-    """Disegna bounding box, classe e track_id sul frame."""
-    canvas = frame_bgr.copy()
-    for obj in tracks:
-        x1, y1, x2, y2 = obj.xyxy
-        if obj.is_waste:
-            color = _WASTE_COLOR
-            thickness = 3
-        else:
-            color_idx = (obj.track_id if obj.track_id is not None else obj.cls_id) % len(_PALETTE)
-            color = _PALETTE[color_idx]
-            thickness = 2
+def _draw_corner_box(
+    canvas: np.ndarray,
+    x1: int,
+    y1: int,
+    x2: int,
+    y2: int,
+    color: tuple[int, int, int],
+    thickness: int = 2,
+    corner_ratio: float = 0.18,
+    fill_alpha: float = 0.0,
+) -> None:
+    """Disegna un box pulito (bordo sottile + angoli marcati, stile professionale)."""
+    if fill_alpha > 0.0 and x2 > x1 and y2 > y1:
+        roi = canvas[y1:y2, x1:x2]
+        tint = np.full_like(roi, color, dtype=np.uint8)
+        cv2.addWeighted(tint, fill_alpha, roi, 1.0 - fill_alpha, 0, roi)
+    cv2.rectangle(canvas, (x1, y1), (x2, y2), color, 1, cv2.LINE_AA)
+    bw, bh = max(1, x2 - x1), max(1, y2 - y1)
+    cl = max(8, min(26, int(round(min(bw, bh) * corner_ratio))))
+    t = max(2, int(thickness))
+    # 4 angoli
+    cv2.line(canvas, (x1, y1), (x1 + cl, y1), color, t, cv2.LINE_AA)
+    cv2.line(canvas, (x1, y1), (x1, y1 + cl), color, t, cv2.LINE_AA)
+    cv2.line(canvas, (x2, y1), (x2 - cl, y1), color, t, cv2.LINE_AA)
+    cv2.line(canvas, (x2, y1), (x2, y1 + cl), color, t, cv2.LINE_AA)
+    cv2.line(canvas, (x1, y2), (x1 + cl, y2), color, t, cv2.LINE_AA)
+    cv2.line(canvas, (x1, y2), (x1, y2 - cl), color, t, cv2.LINE_AA)
+    cv2.line(canvas, (x2, y2), (x2 - cl, y2), color, t, cv2.LINE_AA)
+    cv2.line(canvas, (x2, y2), (x2, y2 - cl), color, t, cv2.LINE_AA)
 
-        cv2.rectangle(canvas, (x1, y1), (x2, y2), color, thickness)
-        tag = f"{obj.label} #{obj.track_id} {obj.conf:.2f}" if obj.track_id is not None else f"{obj.label} {obj.conf:.2f}"
-        (tw, th), baseline = cv2.getTextSize(tag, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
-        y_top = max(0, y1 - th - baseline - 6)
-        cv2.rectangle(canvas, (x1, y_top), (x1 + tw + 8, y_top + th + baseline + 6), color, -1)
+
+def _draw_pill_label(
+    canvas: np.ndarray,
+    text: str,
+    x: int,
+    y: int,
+    accent_color: tuple[int, int, int],
+    font_scale: float = 0.45,
+    min_y: int = 0,
+    placed_boxes: list[tuple[int, int, int, int]] | None = None,
+) -> tuple[int, int, int, int]:
+    """Disegna un'etichetta compatta semitrasparente evitando sovrapposizioni e il banner HUD."""
+    h, w = canvas.shape[:2]
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    (tw, th), baseline = cv2.getTextSize(text, font, font_scale, 1)
+    pad_x, pad_y = 6, 4
+    box_w = tw + 2 * pad_x + 4  # +4 per barra accento sinistra
+    box_h = th + baseline + 2 * pad_y
+
+    lx1 = max(4, min(w - box_w - 4, int(x)))
+    ly1 = max(min_y + 4, min(h - box_h - 4, int(y) - box_h - 2))
+
+    # Sposta verticalmente se si sovrappone a un'etichetta gia' disegnata
+    if placed_boxes is not None:
+        for _ in range(6):
+            cand = (lx1, ly1, lx1 + box_w, ly1 + box_h)
+            overlap = any(
+                not (cand[2] <= pb[0] or cand[0] >= pb[2] or cand[3] <= pb[1] or cand[1] >= pb[3])
+                for pb in placed_boxes
+            )
+            if not overlap:
+                break
+            if ly1 + box_h + 3 + box_h < h - 4:
+                ly1 += box_h + 3
+            elif ly1 - box_h - 3 >= min_y + 4:
+                ly1 -= box_h + 3
+            else:
+                break
+
+    lx2, ly2 = lx1 + box_w, ly1 + box_h
+    if ly2 > ly1 and lx2 > lx1:
+        roi = canvas[ly1:ly2, lx1:lx2]
+        bg = np.full_like(roi, (20, 24, 30), dtype=np.uint8)
+        cv2.addWeighted(bg, 0.72, roi, 0.28, 0, roi)
+        cv2.rectangle(canvas, (lx1, ly1), (lx1 + 3, ly2), accent_color, -1)
         cv2.putText(
             canvas,
-            tag,
-            (x1 + 4, y_top + th + 3),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.55,
-            (15, 15, 15),
-            2,
+            text,
+            (lx1 + 4 + pad_x, ly1 + pad_y + th),
+            font,
+            font_scale,
+            (242, 245, 248),
+            1,
             cv2.LINE_AA,
+        )
+    rect = (lx1, ly1, lx2, ly2)
+    if placed_boxes is not None:
+        placed_boxes.append(rect)
+    return rect
+
+
+def draw_tracks(
+    frame_bgr: np.ndarray,
+    tracks: Sequence[TrackedObject],
+    min_label_y: int = 0,
+) -> np.ndarray:
+    """Disegna bounding box puliti (angoli + etichette compatte senza sovrapposizioni)."""
+    canvas = frame_bgr.copy()
+    h, w = canvas.shape[:2]
+    font_scale = max(0.40, min(0.52, w / 2800.0))
+    placed: list[tuple[int, int, int, int]] = []
+
+    # Disegna prima gli attori e poi i rifiuti cosi' l'immondizia resta sempre in primo piano
+    ordered = sorted(tracks, key=lambda o: (1 if o.is_waste else 0, float(o.conf)))
+    for obj in ordered:
+        x1, y1, x2, y2 = obj.xyxy
+        x1, y1 = max(0, x1), max(0, y1)
+        x2, y2 = min(w - 1, x2), min(h - 1, y2)
+        if x2 <= x1 or y2 <= y1:
+            continue
+
+        if obj.is_waste:
+            color = (40, 125, 255)  # arancione-corallo netto per rifiuti
+            _draw_corner_box(canvas, x1, y1, x2, y2, color, thickness=2, fill_alpha=0.10)
+            lbl = "WASTE" if obj.label.upper() == "WASTE" else obj.label
+            tag = f"{lbl} {obj.conf:.0%}"
+        else:
+            is_person = "person" in obj.label.lower()
+            color = (225, 195, 70) if is_person else (175, 165, 130)  # ciano-azzurro per persone, ardesia per veicoli
+            _draw_corner_box(canvas, x1, y1, x2, y2, color, thickness=2, fill_alpha=0.0)
+            tag = f"{obj.label} #{obj.track_id}" if obj.track_id is not None else obj.label
+
+        _draw_pill_label(
+            canvas,
+            tag,
+            x1,
+            y1,
+            accent_color=color,
+            font_scale=font_scale,
+            min_y=min_label_y,
+            placed_boxes=placed,
         )
     return canvas
 
@@ -477,46 +581,58 @@ def draw_hud(
     chunk_range: tuple[float, float] | None,
     onset: int | None,
 ) -> np.ndarray:
-    """Disegna l'overlay diagnostico (tempo, barra probabilita', stato allarme)."""
-    canvas = draw_tracks(frame_bgr, tracks)
-    h, w = canvas.shape[:2]
+    """Disegna HUD professionale compatto (barra superiore semitrasparente, prob bar, stato allarme)."""
+    h, w = frame_bgr.shape[:2]
+    banner_h = max(48, min(62, int(round(h * 0.065))))
+    canvas = draw_tracks(frame_bgr, tracks, min_label_y=banner_h)
 
-    banner_h = 74
-    overlay = canvas.copy()
-    cv2.rectangle(overlay, (0, 0), (w, banner_h), (18, 20, 26), -1)
-    cv2.addWeighted(overlay, 0.72, canvas, 0.28, 0, canvas)
+    # Banner superiore semitrasparente scuro
+    overlay = canvas[:banner_h, :].copy()
+    cv2.rectangle(overlay, (0, 0), (w, banner_h), (16, 20, 26), -1)
+    cv2.addWeighted(overlay, 0.80, canvas[:banner_h, :], 0.20, 0, canvas[:banner_h, :])
 
-    actors_summary = ", ".join(
-        f"{o.label}#{o.track_id if o.track_id is not None else '?'}" for o in tracks[:5]
-    ) or "nessuno"
-    line1 = f"t={timestamp_sec:5.2f}s | Attori({len(tracks)}): {actors_summary}"
-    cv2.putText(canvas, line1, (14, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (235, 240, 245), 2, cv2.LINE_AA)
+    is_alarm = (onset is not None) or (last_prob is not None and last_prob >= threshold)
+    accent_line = (50, 60, 235) if is_alarm else (80, 195, 120)
+    cv2.line(canvas, (0, banner_h - 1), (w, banner_h - 1), accent_line, 2)
 
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    fs_main = max(0.46, min(0.62, w / 2200.0))
+    fs_sub = max(0.40, min(0.52, w / 2600.0))
+    y_mid = banner_h // 2 + 6
+
+    # Sinistra: timestamp + punteggio chunk pulito
     if last_prob is None:
-        line2 = f"Action model: in attesa primo chunk ({config.CLIP_SEC:.1f}s)..."
+        left_txt = f"t={timestamp_sec:5.1f}s   |   in attesa chunk ({config.CLIP_SEC:.1f}s)"
         prob_val = 0.0
     else:
         c0, c1 = chunk_range or (0.0, 0.0)
-        line2 = f"Chunk [{c0:.1f}s->{c1:.1f}s] prob={last_prob:.3f} (soglia={threshold:.2f})"
+        left_txt = f"t={timestamp_sec:5.1f}s   |   chunk {c0:.1f}-{c1:.1f}s   |   P={last_prob:.2f} (thr {threshold:.2f})"
         prob_val = max(0.0, min(1.0, last_prob))
+    cv2.putText(canvas, left_txt, (16, y_mid), font, fs_main, (238, 242, 246), 1, cv2.LINE_AA)
 
-    cv2.putText(canvas, line2, (14, 52), cv2.FONT_HERSHEY_SIMPLEX, 0.56, (200, 220, 255), 1, cv2.LINE_AA)
+    # Destra: badge stato + barra probabilita' compatta
+    status_txt = f"DUMPING @{onset}s" if onset is not None else "NORMAL"
+    status_bg = (45, 50, 220) if onset is not None else (55, 155, 90)
+    (stw, sth), _ = cv2.getTextSize(status_txt, font, fs_sub, 2)
+    pill_w = stw + 20
+    pill_h = max(24, sth + 12)
+    px2 = w - 14
+    px1 = px2 - pill_w
+    py1 = (banner_h - pill_h) // 2
+    py2 = py1 + pill_h
+    cv2.rectangle(canvas, (px1, py1), (px2, py2), status_bg, -1)
+    cv2.putText(canvas, status_txt, (px1 + 10, py2 - 7), font, fs_sub, (255, 255, 255), 2, cv2.LINE_AA)
 
-    # Barra probabilita' a destra
-    bar_w = min(220, max(120, w // 5))
-    bx1 = w - bar_w - 20
-    by1, by2 = 16, 34
-    cv2.rectangle(canvas, (bx1, by1), (bx1 + bar_w, by2), (70, 75, 85), -1)
-    fill_color = (40, 60, 240) if prob_val >= threshold else (70, 200, 110)
-    cv2.rectangle(canvas, (bx1, by1), (bx1 + int(bar_w * prob_val), by2), fill_color, -1)
-    tx = bx1 + int(bar_w * max(0.0, min(1.0, threshold)))
-    cv2.line(canvas, (tx, by1 - 2), (tx, by2 + 2), (255, 255, 255), 2)
+    bar_w = min(200, max(90, w // 6))
+    bx2 = px1 - 14
+    bx1 = bx2 - bar_w
+    by1 = banner_h // 2 - 6
+    by2 = banner_h // 2 + 6
+    if bx1 > int(w * 0.48):
+        cv2.rectangle(canvas, (bx1, by1), (bx2, by2), (55, 62, 74), -1)
+        fill_col = (50, 65, 235) if prob_val >= threshold else (80, 195, 120)
+        cv2.rectangle(canvas, (bx1, by1), (bx1 + int(bar_w * prob_val), by2), fill_col, -1)
+        tx = bx1 + int(bar_w * max(0.0, min(1.0, threshold)))
+        cv2.line(canvas, (tx, by1 - 3), (tx, by2 + 3), (255, 255, 255), 2)
 
-    if onset is not None:
-        status_txt = f"DUMPING RILEVATO! ONSET = {onset}s"
-        status_col = (40, 40, 235)
-    else:
-        status_txt = "STATO: NORMALE"
-        status_col = (70, 190, 90)
-    cv2.putText(canvas, status_txt, (bx1, 58), cv2.FONT_HERSHEY_SIMPLEX, 0.55, status_col, 2, cv2.LINE_AA)
     return canvas

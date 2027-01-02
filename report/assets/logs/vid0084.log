@@ -1,0 +1,14 @@
+﻿Caricato action model: C:\Users\User\Desktop\ARTIFICIAL\weights\vjepa2_vitl_ssv2_v4_full.pt (vjepa2_vitl_ssv2, peso=1.0, fp16=False) su cpu
+Caricato action model: C:\Users\User\Desktop\ARTIFICIAL\weights\videomae_base_ssv2_v4_llrd_full.pt (videomae_base_ssv2, peso=1.0, fp16=False) su cpu
+Caricata testa OAD causale: C:\Users\User\Desktop\ARTIFICIAL\weights\lstr_mil_d48_e19.pt (variant=LSTR-MIL-d48, blend=1.0, thr=0.65)
+Detector caricato: C:\Users\User\Desktop\ARTIFICIAL\weights\yoloworld_iwdd.pt (conf=0.18)
+
+Analisi di: dataset\val\videos\vid0084.mp4 (thr=0.65, tta_zoom=0.25, oad=True)
+  [vid0084] chunk#00 [ 0.00s ->  3.20s] raw=0.014 smooth=0.014 attori=SI
+  [vid0084] chunk#01 [ 3.20s ->  6.40s] raw=0.301 smooth=0.301 attori=SI
+  [vid0084] chunk#02 [ 5.60s ->  8.75s] raw=0.712 smooth=0.712 attori=SI [tail] >>> SCATTA ONSET=8s
+
+Video annotato salvato in : report\assets\videos\raw\vid0084_annotated.mp4
+Output ufficiale .txt    : report\assets\videos\raw\vid0084.txt -> 8
+Detection (somma frame)  : WASTE: 443, person: 129, motorcycle: 79, car: 57
+Ground truth reale       : label=true timestamp=4 (static dumping, night)
